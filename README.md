@@ -271,6 +271,12 @@ Ordered. Done items are kept for the record.
     `ArrayValue`) render in Rust.
 13. **Shadow-mode field report**: run a real application in `RUFEE_MODE=shadow`
     and collect mismatches before recommending `rust` mode.
+14. **Rust-mode fallback after consumed input**: Rust reads one-shot input
+    (a generator of `Case` branches, insert rows or fields) as it renders. If
+    it then declines a later node or raises, the fallback hands peewee the
+    same query with that input consumed, and peewee renders it empty (`CASE x
+    ELSE ? END`). Shadow mode is not affected (peewee renders first). Tracked
+    in `tests/known_gaps.py`.
 
 ## Development setup
 

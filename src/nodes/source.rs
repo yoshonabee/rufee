@@ -88,10 +88,8 @@ pub fn values_list<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResul
     }
     let scope = ctx.scope();
     if scope == SCOPE_SOURCE || scope == SCOPE_NORMAL {
-        let rows: Vec<Bound<'py, PyAny>> = node
-            .getattr(intern!(py, "_values"))?
-            .try_iter()?
-            .collect::<PyResult<_>>()?;
+        // `[EnclosedNodeList(row) for row in self._values]`
+        let rows = ctx.iter_input(&node.getattr(intern!(py, "_values"))?)?;
         // peewee 4: an operand (`x IN (VALUES ...)`) keeps its parentheses
         // even when the enclosing Expression already wrote one.
         let parens = !ctx.state.parentheses || ctx.state.flags.in_expr;
@@ -101,7 +99,7 @@ pub fn values_list<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResul
             ctx.with(Over::default().parens(false), |ctx| {
                 let n = rows.len();
                 for (i, row) in rows.iter().enumerate() {
-                    let items: Vec<Bound<'py, PyAny>> = row.try_iter()?.collect::<PyResult<_>>()?;
+                    let items = ctx.seq_input(row)?;
                     basic::enclosed_items(ctx, &items)?;
                     if i + 1 < n {
                         ctx.literal(", ");
@@ -119,9 +117,10 @@ pub fn values_list<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResul
             let columns = node.getattr(intern!(py, "_columns"))?;
             if columns.is_truthy()? {
                 // Any iterable, as `[Entity(c) for c in self._columns]`.
-                let names: Vec<String> = columns
-                    .try_iter()?
-                    .map(|c| c?.extract::<String>())
+                let names: Vec<String> = ctx
+                    .iter_input(&columns)?
+                    .iter()
+                    .map(|c| c.extract::<String>())
                     .collect::<PyResult<_>>()?;
                 ctx.with(Over::default().parens(true), |ctx| {
                     let n = names.len();

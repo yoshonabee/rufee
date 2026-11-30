@@ -44,6 +44,23 @@ not affected by that bug.
   `stats.iterators_replayed`, the number of one-shot iterators peewee's render
   consumed and Rust was given a replay of. `stats.rejected` in shadow mode now
   counts queries peewee itself rejected.
+- **Fix (`rust` mode): a fallback lost one-shot input Rust had read.** When
+  Rust read a one-shot iterator (a generator of `Case` branches, insert rows or
+  fields, `SQL` params, `ValuesList` rows) and then declined a later node or
+  raised, the fallback rendered the same query with that iterator consumed:
+  `CASE x ELSE ? END`, an insert with fewer rows or columns. Rust now records
+  every one-shot iterator it reads and attaches `(iterator, items)` pairs to
+  the exception (`_rufee_consumed`, name exported as
+  `rufee._native.CONSUMED_ATTR`). The fallback hands the items to peewee
+  through stand-ins, in peewee's reading order, and then puts the original
+  iterators back. `stats.iterators_replayed` counts these too.
+- **Fix (`rust` mode): NodeList positions accepted what peewee refuses.**
+  peewee renders column lists, `ORDER BY`, `GROUP BY`, `RETURNING`, `DISTINCT
+  ON`, CTE lists, `ValuesList` rows and `NodeList`s with `len(nodes)` and
+  `nodes[i]`, so a generator, `map` or set there raises `TypeError`. Rust
+  iterated them and rendered the query. It now checks the same way, raises the
+  same error, and does not consume the iterator. Function arguments follow
+  peewee too: `len()`, then `args[0]` when there is exactly one.
 - **Fix (`rust` mode): generators in node positions.** peewee 4 unpacks a
   generator into a list of values (`types.GeneratorType` is in its
   `multi_types`), so `fn.COALESCE(col, (x for x in ...))` or `col == (x for x

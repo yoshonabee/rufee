@@ -17,7 +17,9 @@ pub fn query_ctes<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult
     if !cte_list.is_truthy()? {
         return Ok(());
     }
-    let ctes: Vec<Bound<'py, PyAny>> = cte_list.try_iter()?.collect::<PyResult<_>>()?;
+    // `CommaNodeList(self._cte_list)` needs a sequence; peewee's
+    // `any(... for cte in self._cte_list)` before it raises the same way.
+    let ctes = ctx.seq_input(&cte_list)?;
     let mut recursive = false;
     for c in &ctes {
         if c.getattr(intern!(py, "_recursive"))?.is_truthy()? {
@@ -412,8 +414,9 @@ pub fn raw_query<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<
     ctx.literal(&sql);
     let params = node.getattr(intern!(py, "_params"))?;
     if params.is_truthy()? {
-        for p in params.try_iter()? {
-            ctx.value(&p?, Converter::Default, false)?;
+        // `for param in self._params`
+        for p in ctx.iter_input(&params)? {
+            ctx.value(&p, Converter::Default, false)?;
         }
     }
     Ok(())

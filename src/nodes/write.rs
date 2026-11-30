@@ -340,7 +340,15 @@ pub fn insert<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()>
         } else if isa(&insert_data, &c.select_query)? || isa(&insert_data, &c.sql)? {
             query_insert(ctx, &insert_data, &columns)?;
         } else {
-            let rows = insert_data.try_iter()?;
+            // `iter(insert)`: a one-shot iterator of rows is read whole and
+            // recorded, so a fallback render still sees every row.
+            let rows = if insert_data.is_instance_of::<pyo3::types::PyIterator>() {
+                PyList::new(py, ctx.iter_input(&insert_data)?)?
+                    .into_any()
+                    .try_iter()?
+            } else {
+                insert_data.try_iter()?
+            };
             generate_insert(ctx, node, rows, &columns)?;
         }
 
@@ -479,8 +487,9 @@ fn generate_insert<'py>(
     } else {
         let mut clean = Vec::new();
         let seen = PySet::empty(py)?;
-        for column in columns.try_iter()? {
-            let column_obj = resolve(column?)?;
+        // `for column in columns`
+        for column in ctx.iter_input(columns)? {
+            let column_obj = resolve(column)?;
             seen.add(&column_obj)?;
             clean.push(column_obj);
         }

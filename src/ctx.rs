@@ -5,10 +5,12 @@
 //! writes `(` and leaving it writes `)`.
 
 use pyo3::intern;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString};
+use pyo3::types::{PyDict, PyIterator, PyList, PyString, PyTuple};
 
 use crate::classes::{classes, isa, Classes, SCOPE_COLUMN, SCOPE_NORMAL};
 use crate::nodes;
@@ -316,7 +318,15 @@ pub struct Ctx<'py> {
     pub state: State,
     stack: Vec<State>,
     pub aliases: AliasManager,
+    /// One-shot iterators read during this render, with the items read from
+    /// each. Shared with the scratch contexts of `as_new`, which read the
+    /// same query. If the render fails, the Python side gives these items
+    /// back to peewee's fallback render (see `lib.rs`).
+    pub consumed: Consumed,
 }
+
+/// `(iterator, tuple of the items read from it)`, in reading order.
+pub type Consumed = Rc<RefCell<Vec<(Py<PyAny>, Py<PyAny>)>>>;
 
 impl<'py> Ctx<'py> {
     pub fn new(
@@ -324,6 +334,7 @@ impl<'py> Ctx<'py> {
         scope: u8,
         parentheses: bool,
         settings: &Bound<'py, PyDict>,
+        consumed: Consumed,
     ) -> PyResult<Self> {
         Ok(Ctx {
             py,
@@ -338,6 +349,7 @@ impl<'py> Ctx<'py> {
             },
             stack: Vec::new(),
             aliases: AliasManager::new(py),
+            consumed,
         })
     }
 
@@ -357,7 +369,50 @@ impl<'py> Ctx<'py> {
             },
             stack: Vec::new(),
             aliases: AliasManager::new(self.py),
+            consumed: Rc::clone(&self.consumed),
         })
+    }
+
+    /// `for item in obj` over input the caller put in the query: any
+    /// iterable. A one-shot iterator is read whole and recorded in
+    /// `consumed`, so a failed render can give its items back to peewee.
+    pub fn iter_input(&self, obj: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+        if !obj.is_instance_of::<PyIterator>() {
+            return obj.try_iter()?.collect();
+        }
+        let mut items = Vec::new();
+        let mut error = None;
+        for item in obj.try_iter()? {
+            match item {
+                Ok(v) => items.push(v),
+                Err(e) => {
+                    error = Some(e);
+                    break;
+                }
+            }
+        }
+        let read = PyTuple::new(self.py, &items)?.into_any().unbind();
+        self.consumed
+            .borrow_mut()
+            .push((obj.clone().unbind(), read));
+        match error {
+            Some(e) => Err(e),
+            None => Ok(items),
+        }
+    }
+
+    /// The items of `NodeList(obj)`: `len(obj)`, then `obj[i]`. Like
+    /// peewee, this refuses what has no length (a generator, `map`) and
+    /// what cannot be indexed (a set), and never consumes an iterator.
+    pub fn seq_input(&self, obj: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+        if let Ok(list) = obj.cast::<PyList>() {
+            return Ok(list.iter().collect());
+        }
+        if let Ok(tuple) = obj.cast::<PyTuple>() {
+            return Ok(tuple.iter().collect());
+        }
+        let n = obj.len()?;
+        (0..n).map(|i| obj.get_item(i)).collect()
     }
 
     #[inline]

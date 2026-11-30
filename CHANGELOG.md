@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.2.2
+
+Shadow mode fixes for inserts, more counters for rollouts, and Postgres.
+**Upgrade before running shadow mode**: in 0.2.1 and earlier, shadow mode lost
+inserts with one-shot rows (see below). `rust` and `off` modes were not
+affected.
 
 - **More counters in `rufee.stats`** (all in `snapshot()`, all cleared by
   `reset()`):
@@ -31,7 +36,6 @@
   `JsonPath` (`data.path(...)`), `ObjectSlice` (array indexes and slices) and
   `ArrayValue` (array comparisons and `contains*`). They used to fall back to
   peewee.
-- Python 3.14 is tested in CI and listed in the classifiers.
 - The dev extras add `psycopg2-binary`, `psycopg[binary]` and `apsw`, so the
   sqlite lane also runs peewee's APSW tests.
 
@@ -55,6 +59,8 @@ Observability for shadow-mode rollouts. Rendering is unchanged.
 - New [`docs/migration-guide.md`](docs/migration-guide.md): shadow → rust
   rollout, what rufee logs and counts, exporting the counters, mismatch triage,
   rollback.
+- Python 3.14 is tested in CI and listed in the classifiers (the `abi3-py311`
+  wheels already loaded on it).
 
 ## 0.2.0
 

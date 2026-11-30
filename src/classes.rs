@@ -74,6 +74,7 @@ classes! {
     qualify_names = "peewee"::"qualify_names",
     mapping = "collections.abc"::"Mapping",
     range = "builtins"::"range",
+    generator = "types"::"GeneratorType",
     datetime = "datetime"::"datetime",
     date = "datetime"::"date",
     time = "datetime"::"time",

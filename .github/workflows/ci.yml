@@ -83,6 +83,10 @@ jobs:
         run: .venv/bin/python scripts/run_peewee_tests.py -e postgres --safe
       - name: postgres / psycopg3 safe (must pass)
         run: .venv/bin/python scripts/run_peewee_tests.py -e psycopg3 --safe
+      - name: sqlite shadow (must pass, no mismatch)
+        run: .venv/bin/python scripts/run_peewee_tests.py -e sqlite --shadow
+      - name: mysql shadow (must pass, no mismatch)
+        run: .venv/bin/python scripts/run_peewee_tests.py -e mysql --shadow
       - name: sqlite strict (coverage report)
         run: .venv/bin/python scripts/run_peewee_tests.py -e sqlite --strict --json strict-sqlite.json | tail -40
       - name: mysql strict (coverage report)

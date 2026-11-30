@@ -6,6 +6,7 @@ import logging
 import os
 import sys
 import threading
+import types
 from time import perf_counter_ns
 from collections import deque
 from collections.abc import Callable, Iterator
@@ -28,7 +29,7 @@ log = logging.getLogger("rufee")
 SUPPORTED_PEEWEE = "4.5."
 
 MODE_RUST = "rust"      # render with Rust, fall back to peewee when unsupported
-MODE_SHADOW = "shadow"  # render both, log mismatches, return peewee's result
+MODE_SHADOW = "shadow"  # render with peewee, then Rust; log mismatches, return peewee's result
 MODE_OFF = "off"        # pure pass-through to peewee
 
 
@@ -54,7 +55,7 @@ class Stats:
     rust: int = 0        # queries rendered by Rust and returned
     fallback: int = 0    # queries rendered by peewee after Rust declined or raised
     errors: int = 0      # of those, Rust raised (not Unsupported): a Rust bug
-    rejected: int = 0    # Rust declined or raised and peewee raised too: an invalid query
+    rejected: int = 0    # peewee raised too (shadow: peewee raised): an invalid query
     shadow: int = 0      # shadow comparisons performed
     mismatch: int = 0    # shadow comparisons that differed
     mismatch_sql: int = 0     # of those, the SQL strings differed
@@ -63,8 +64,8 @@ class Stats:
     fallback_ns: int = 0      # peewee render time of the queries counted in `fallback`
     shadow_rust_ns: int = 0   # Rust render time of the queries counted in `shadow`
     shadow_peewee_ns: int = 0  # peewee render time of the same queries
-    inserts_materialized: int = 0  # shadow inserts whose one-shot rows were made a list
-    defaults_replayed: int = 0     # callable default values replayed to peewee in shadow
+    iterators_replayed: int = 0  # one-shot iterators replayed to the Rust render in shadow
+    defaults_replayed: int = 0   # callable default values replayed to the Rust render in shadow
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def _bump(self, name: str) -> None:
@@ -91,7 +92,7 @@ _COUNTERS = (
     "rust", "fallback", "errors", "rejected", "shadow", "mismatch",
     "mismatch_sql", "mismatch_params",
     "rust_ns", "fallback_ns", "shadow_rust_ns", "shadow_peewee_ns",
-    "inserts_materialized", "defaults_replayed",
+    "iterators_replayed", "defaults_replayed",
 )
 
 
@@ -162,20 +163,242 @@ def _reference_render(query, scope, parentheses, settings):
     return ctx.sql(query).query()
 
 
-def _materialize_insert_rows(query) -> bool:
-    """Turn one-shot insert rows into a list before shadow mode renders twice.
+def _record(slot):
+    slot.used = True
+    for item in slot.original:
+        slot.buffer.append(item)
+        yield item
 
-    ``insert_many(generator)``, ``insert_many(zip(...), fields=...)`` and
-    ``Model.bulk_create`` (which builds its rows with a generator) hand the
-    query an iterator. The first render consumes it, so the second one, whose
-    result is the one executed, would see no rows: peewee then raises "no rows
-    to insert" or writes nothing. A list renders the same and survives both.
+
+def _replay(slot):
+    # Items the first render consumed, then whatever it left in the source.
+    yield from tuple(slot.buffer)
+    yield from _record(slot)
+
+
+class _IteratorProxy:
+    """Stands in for a one-shot iterator that is not a generator.
+
+    peewee treats generators and other iterators differently
+    (``types.GeneratorType`` is in ``multi_types``, ``map`` and ``zip`` are
+    not), so a generator is replaced by a generator and anything else by this
+    plain iterator. ``str`` and ``repr`` are the source's, so a converter that
+    turns the iterator itself into a string sees what it would see without
+    rufee.
     """
-    rows = getattr(query, "_insert", None)
-    if isinstance(rows, Iterator):
-        query._insert = list(rows)
-        return True
-    return False
+
+    __slots__ = ("_items", "source")
+
+    def __init__(self, items, source):
+        self._items = items
+        self.source = source
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._items)
+
+    def __repr__(self):
+        return repr(self.source)
+
+    def __str__(self):
+        return str(self.source)
+
+
+class _Slot:
+    """One place in a query tree that holds a one-shot iterator."""
+
+    __slots__ = ("container", "key", "original", "buffer", "used")
+
+    def __init__(self, container, key, original):
+        self.container = container
+        self.key = key
+        self.original = original
+        self.buffer = []
+        self.used = False  # peewee's render iterated it
+
+    def _install(self, items):
+        if not isinstance(self.original, types.GeneratorType):
+            items = _IteratorProxy(items, self.original)
+        self.container[self.key] = items
+        return items
+
+    def record(self):
+        return self._install(_record(self))
+
+    def replay(self):
+        return self._install(_replay(self))
+
+    def restore(self):
+        self.container[self.key] = self.original
+
+
+class _TupleSlot:
+    """A tuple rebuilt around the replaced iterators it (indirectly) holds."""
+
+    __slots__ = ("container", "key", "original", "items", "make")
+
+    def __init__(self, container, key, original, items, make):
+        self.container = container
+        self.key = key
+        self.original = original
+        self.items = items
+        self.make = make
+
+    def rebuild(self):
+        self.container[self.key] = self.make(self.items)
+
+    def restore(self):
+        self.container[self.key] = self.original
+
+
+# Leaves of the walk: shared model metadata (fields, tables, model instances)
+# and nodes whose payload is a parameter. A ``Value`` decides at construction
+# whether to unpack its value (generators included), so a non-unpacked value is
+# an opaque parameter and only the unpacked ``values`` can hold nodes.
+_LEAF_NODES = (peewee.Field, peewee.Table, peewee.Model, peewee.Entity)
+_SCALARS = (str, bytes, bytearray, int, float, bool, type(None))
+
+
+class _OneShots:
+    """Make every one-shot iterator in a query survive two renders.
+
+    peewee renders iterables it is handed by iterating them: insert rows,
+    ``Case`` branches, ``ValuesList`` rows and columns, ``SQL`` params, insert
+    columns, and any generator in a node position (peewee wraps a raw value
+    in ``Value``, which unpacks generators). Shadow mode renders twice, so a
+    generator or other iterator anywhere in the tree would be empty for the
+    second render. The executed render is peewee's and comes first, so the
+    executed SQL is always right; replaying keeps the Rust render comparable.
+
+    Before peewee renders, every iterator reachable from the query is swapped
+    for one that records what it yields; before Rust renders, for one that
+    replays it. Afterwards the original iterators are put back, consumed as
+    far as peewee consumed them, which is the state they are in without rufee.
+
+    Iterators in parameter positions (update and insert values, ``SQL``
+    params, a ``Value`` that is not unpacked) are left alone: peewee passes
+    them to the driver as they are instead of iterating them.
+    """
+
+    __slots__ = ("slots", "tuples", "proxies", "_seen")
+
+    def __init__(self, query):
+        self.slots = []
+        self.tuples = []  # post-order: inner tuples are rebuilt before outer ones
+        self.proxies = {}  # id(stand-in) -> (stand-in, original)
+        self._seen = set()
+        self._node(query)
+        del self._seen
+
+    def __bool__(self):
+        return bool(self.slots)
+
+    # -- walk ------------------------------------------------------------------
+
+    def _visit(self, container, key, value, param=False):
+        """Find the one-shot iterators in ``value``, which ``container[key]`` holds."""
+        if isinstance(value, _SCALARS):
+            return
+        if isinstance(value, Iterator):
+            if not param:
+                self.slots.append(_Slot(container, key, value))
+            return
+        if isinstance(value, peewee.Node):
+            self._node(value)
+            return
+        if id(value) in self._seen:
+            return
+        if isinstance(value, list):
+            self._seen.add(id(value))
+            for i, item in enumerate(value):
+                self._visit(value, i, item, param)
+        elif isinstance(value, dict):
+            self._seen.add(id(value))
+            for k, item in list(value.items()):
+                self._visit(value, k, item, param)
+        elif isinstance(value, tuple):
+            self._tuple(container, key, value, param)
+
+    def _tuple(self, container, key, value, param):
+        if type(value) is tuple:
+            make = tuple
+        elif hasattr(type(value), "_make"):  # namedtuple
+            make = type(value)._make
+        else:
+            return
+        items = list(value)
+        before = (len(self.slots), len(self.tuples))
+        for i, item in enumerate(items):
+            self._visit(items, i, item, param)
+        if (len(self.slots), len(self.tuples)) != before:
+            self.tuples.append(_TupleSlot(container, key, value, items, make))
+
+    def _node(self, node):
+        if isinstance(node, _LEAF_NODES) or id(node) in self._seen:
+            return
+        self._seen.add(id(node))
+        attrs = getattr(node, "__dict__", None)
+        if not attrs:
+            return
+        if isinstance(node, peewee.Value):
+            if node.multi:
+                self._visit(attrs, "values", attrs.get("values"))
+            return
+        for name, value in list(attrs.items()):
+            self._visit(attrs, name, value, param=self._is_param(node, name, value))
+
+    @staticmethod
+    def _is_param(node, name, value):
+        """Whether the items of ``node.<name>`` are parameters, not nodes to render."""
+        if name == "_update" and isinstance(node, (peewee.Update, peewee.OnConflict)):
+            return True  # {column: value}: non-node values become parameters
+        if name == "params" and isinstance(node, peewee.SQL):
+            # The params are iterated, then each one is a parameter.
+            return not isinstance(value, Iterator)
+        if name == "_insert" and isinstance(node, peewee.Insert):
+            # Rows (or the dict of a single row) hold parameters; an iterator
+            # of rows is consumed by the render and must be replayed.
+            return not isinstance(value, Iterator)
+        return False
+
+    # -- phases ----------------------------------------------------------------
+
+    def _rebuild_tuples(self):
+        for t in self.tuples:
+            t.rebuild()
+
+    def record(self):
+        for slot in self.slots:
+            proxy = slot.record()
+            self.proxies[id(proxy)] = (proxy, slot.original)
+        self._rebuild_tuples()
+
+    @property
+    def consumed(self) -> int:
+        """How many of the iterators peewee's render actually iterated."""
+        return sum(slot.used for slot in self.slots)
+
+    def replay(self):
+        for slot in self.slots:
+            proxy = slot.replay()
+            self.proxies[id(proxy)] = (proxy, slot.original)
+        self._rebuild_tuples()
+
+    def restore(self):
+        for slot in self.slots:
+            slot.restore()
+        for t in reversed(self.tuples):
+            t.restore()
+
+    def unwrap(self, params):
+        """Put the original object back where a stand-in iterator became a parameter."""
+        if not self.proxies:
+            return params
+        # The proxies are kept alive in the map, so an id cannot be reused.
+        return [self.proxies[id(p)][1] if id(p) in self.proxies else p
+                for p in params]
 
 
 class _DefaultReplay:
@@ -185,9 +408,9 @@ class _DefaultReplay:
     with ``query.get_default_data()[column]``, calling it when it is callable
     (``uuid4``, ``datetime.now``, an id generator). Shadow mode renders twice,
     so each call would produce a different value and every such insert would
-    report a params mismatch. This records the values returned during the Rust
-    render and hands the same values, in the same order per column, to the
-    reference render.
+    report a params mismatch. This records the values returned during peewee's
+    render, which is the one executed, and hands the same values, in the same
+    order per column, to the Rust render.
 
     The override is an attribute on the query instance, not a change to
     ``model._meta.defaults``, which every thread inserting into the table
@@ -199,7 +422,7 @@ class _DefaultReplay:
     def __init__(self, query):
         self.query = query
         self.active = False
-        self.replayed = 0  # recorded values handed to the reference render
+        self.replayed = 0  # recorded values handed to the Rust render
         get_default_data = getattr(query, "get_default_data", None)
         if get_default_data is None:
             return
@@ -226,8 +449,8 @@ class _DefaultReplay:
         return record
 
     def _replayer(self, default, queue):
-        # An empty queue means the reference render needs more defaults than
-        # the Rust render used. A fresh value then makes the params differ, so
+        # An empty queue means the Rust render needs more defaults than
+        # peewee's render used. A fresh value then makes the params differ, so
         # the disagreement still shows up as a mismatch.
         def replay():
             if queue:
@@ -341,6 +564,23 @@ def _mismatch_details(query, rust, ref) -> dict:
     return details
 
 
+def _log_fallback(query, exc):
+    if log.isEnabledFor(logging.DEBUG):
+        log.debug("rufee: fallback", extra={"rufee": {
+            "query_type": type(query).__name__,
+            "callsite": _callsite(),
+            "reason": f"{type(exc).__name__}: {exc}",
+        }})
+
+
+def _log_renderer_error(query, exc):
+    log.warning("rufee: renderer error", extra={"rufee": {
+        "query_type": type(query).__name__,
+        "callsite": _callsite(),
+        "error": f"{type(exc).__name__}: {exc}",
+    }})
+
+
 class Context(_PeeweeContext):
     """Drop-in ``peewee.Context`` whose top-level query rendering runs in Rust.
 
@@ -364,23 +604,13 @@ class Context(_PeeweeContext):
         return super().sql(obj)
 
     def _render_query(self, query):
-        state = self.state
-        settings = state.settings
-        replay = None
         if _config.mode == MODE_SHADOW:
-            if _materialize_insert_rows(query):
-                stats._bump("inserts_materialized")
-            replay = _DefaultReplay(query)
+            return self._render_shadow(query)
+        state = self.state
         try:
-            if replay is None:
-                start = perf_counter_ns()
-                result = _native.render(query, state.scope, state.parentheses, settings)
-                rust_ns = perf_counter_ns() - start
-            else:
-                with replay.record():
-                    start = perf_counter_ns()
-                    result = _native.render(query, state.scope, state.parentheses, settings)
-                    rust_ns = perf_counter_ns() - start
+            start = perf_counter_ns()
+            result = _native.render(query, state.scope, state.parentheses, state.settings)
+            rust_ns = perf_counter_ns() - start
         except Unsupported as exc:
             return self._fallback(query, exc)
         except Exception as exc:  # noqa: BLE001 - any Rust-side failure is a fallback
@@ -392,36 +622,81 @@ class Context(_PeeweeContext):
             # bug: the result is still correct, but it is counted in `errors`
             # and worth a warning.
             self._fallback(query, exc, rust_error=True)
-            log.warning("rufee: renderer error", extra={"rufee": {
-                "query_type": type(query).__name__,
-                "callsite": _callsite(),
-                "error": f"{type(exc).__name__}: {exc}",
-            }})
+            _log_renderer_error(query, exc)
             return self
+        stats._add(rust=1, rust_ns=rust_ns)
+        return self._emit(result)
 
-        if replay is not None:
-            with replay.replay():
+    def _render_shadow(self, query):
+        """Render with peewee, whose result is executed, then compare Rust's.
+
+        peewee goes first so that the executed SQL is exactly what peewee
+        alone would produce, whatever the query holds: anything consumed or
+        generated during a render is consumed or generated by peewee, as
+        without rufee. One-shot iterators and callable insert defaults are
+        recorded during that render and replayed to the Rust render, which
+        only has to produce the same output.
+        """
+        state = self.state
+        settings = state.settings
+        oneshots = _OneShots(query)
+        defaults = _DefaultReplay(query)
+        try:
+            oneshots.record()
+            with defaults.record():
                 start = perf_counter_ns()
-                ref = _reference_render(query, state.scope, state.parentheses, settings)
+                try:
+                    sql, params = _reference_render(
+                        query, state.scope, state.parentheses, settings)
+                except Exception:
+                    stats._bump("rejected")
+                    raise
                 peewee_ns = perf_counter_ns() - start
-            counts = {
-                "shadow": 1,
-                "shadow_rust_ns": rust_ns,
-                "shadow_peewee_ns": peewee_ns,
-                "defaults_replayed": replay.replayed,
-            }
-            mismatch = (result[0], list(result[1])) != (ref[0], list(ref[1]))
-            if mismatch:
-                counts["mismatch"] = 1
-                counts["mismatch_sql" if result[0] != ref[0] else "mismatch_params"] = 1
-            stats._add(**counts)
-            if mismatch:
-                log.warning("rufee: shadow mismatch",
-                            extra={"rufee": _mismatch_details(query, result, ref)})
-            result = ref
-        else:
-            stats._add(rust=1, rust_ns=rust_ns)
+            params = oneshots.unwrap(params)
 
+            consumed = oneshots.consumed  # before Rust iterates anything
+            oneshots.replay()
+            with defaults.replay():
+                start = perf_counter_ns()
+                try:
+                    rust = _native.render(query, state.scope, state.parentheses, settings)
+                except Unsupported as exc:
+                    if not _config.fallback:
+                        raise
+                    _log_fallback(query, exc)
+                    stats._add(fallback=1, fallback_ns=peewee_ns)
+                    return self._emit((sql, params))
+                except Exception as exc:  # noqa: BLE001 - a Rust bug, peewee's result stands
+                    if not _config.fallback:
+                        raise
+                    _log_fallback(query, exc)
+                    stats._add(fallback=1, errors=1, fallback_ns=peewee_ns)
+                    _log_renderer_error(query, exc)
+                    return self._emit((sql, params))
+                rust_ns = perf_counter_ns() - start
+        finally:
+            oneshots.restore()
+
+        rust = (rust[0], oneshots.unwrap(list(rust[1])))
+        ref = (sql, params)
+        counts = {
+            "shadow": 1,
+            "shadow_rust_ns": rust_ns,
+            "shadow_peewee_ns": peewee_ns,
+            "iterators_replayed": consumed,
+            "defaults_replayed": defaults.replayed,
+        }
+        mismatch = (rust[0], rust[1]) != (sql, list(params))
+        if mismatch:
+            counts["mismatch"] = 1
+            counts["mismatch_sql" if rust[0] != sql else "mismatch_params"] = 1
+        stats._add(**counts)
+        if mismatch:
+            log.warning("rufee: shadow mismatch",
+                        extra={"rufee": _mismatch_details(query, rust, ref)})
+        return self._emit(ref)
+
+    def _emit(self, result):
         sql, params = result
         self._sql.append(sql)
         self._values.extend(params)
@@ -433,12 +708,7 @@ class Context(_PeeweeContext):
         # Logged before peewee renders, so a query peewee rejects is logged too.
         # Some of those never reach the caller: peewee's Insert swallows its own
         # "no rows to insert" error at execute time.
-        if log.isEnabledFor(logging.DEBUG):
-            log.debug("rufee: fallback", extra={"rufee": {
-                "query_type": type(query).__name__,
-                "callsite": _callsite(),
-                "reason": f"{type(exc).__name__}: {exc}",
-            }})
+        _log_fallback(query, exc)
         start = perf_counter_ns()
         try:
             result = super().sql(query)

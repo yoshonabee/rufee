@@ -118,7 +118,11 @@ pub fn values_list<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResul
             ctx.entity(&[&a])?;
             let columns = node.getattr(intern!(py, "_columns"))?;
             if columns.is_truthy()? {
-                let names: Vec<String> = columns.extract()?;
+                // Any iterable, as `[Entity(c) for c in self._columns]`.
+                let names: Vec<String> = columns
+                    .try_iter()?
+                    .map(|c| c?.extract::<String>())
+                    .collect::<PyResult<_>>()?;
                 ctx.with(Over::default().parens(true), |ctx| {
                     let n = names.len();
                     for (i, name) in names.iter().enumerate() {

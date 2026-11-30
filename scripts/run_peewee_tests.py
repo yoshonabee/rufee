@@ -19,10 +19,16 @@ Modes (``RUFEE_FALLBACK`` or ``--strict`` / ``--safe``):
   exits 0 unless ``--fail-on-unexpected`` is given.
 * safe: fallback on. Everything must pass except the allow-listed, pre-existing
   failures of the chosen backend; otherwise exit 1.
+* shadow (``--shadow``): shadow mode, fallback on. peewee's render is the one
+  executed, so the suite must pass like the baseline; the Rust render of every
+  query is compared, and any mismatch exits 1 unless ``--allow-mismatch``.
+  On the postgres engines, parameters wrapped in driver adapters without
+  ``__eq__`` (psycopg's ``Json``, ``Binary``) compare unequal even when
+  identical, so those lanes report mismatches that are not rendering bugs.
 
 Usage::
 
-    scripts/run_peewee_tests.py [-e sqlite|mysql|postgres|psycopg3] [--strict|--safe]
+    scripts/run_peewee_tests.py [-e sqlite|mysql|postgres|psycopg3] [--strict|--safe|--shadow]
                                 [--json out]
                                 [--peewee-src DIR] [tests.module ...]
 """
@@ -98,6 +104,8 @@ def parse_args(argv):
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--strict", action="store_true", help="fallback off (default from RUFEE_FALLBACK)")
     mode.add_argument("--safe", action="store_true", help="fallback on")
+    mode.add_argument("--shadow", action="store_true",
+                      help="shadow mode: execute peewee's render, compare Rust's")
     p.add_argument("--peewee-src", default=str(ROOT / "peewee-src"),
                    help="checkout of peewee at the supported tag (default: ./peewee-src)")
     mode.add_argument("--baseline", action="store_true",
@@ -105,6 +113,8 @@ def parse_args(argv):
     p.add_argument("--json", help="write per-test outcomes and the summary to this file")
     p.add_argument("--update-known-failures", action="store_true",
                    help="rewrite scripts/known_failures/<engine>.txt from this run's failures")
+    p.add_argument("--allow-mismatch", action="store_true",
+                   help="in shadow mode, report mismatches without failing")
     p.add_argument("-v", "--verbosity", type=int, default=1)
     p.add_argument("--failfast", action="store_true")
     p.add_argument("--fail-on-unexpected", action="store_true",
@@ -208,12 +218,13 @@ def cleanup_scratch_files() -> None:
             p.unlink()
 
 
-def bind_rufee(strict: bool, baseline: bool = False) -> None:
+def bind_rufee(strict: bool, baseline: bool = False, shadow: bool = False) -> None:
     import peewee
 
     import rufee
 
-    rufee.configure(mode="off" if baseline else "rust", fallback=not strict)
+    mode = "off" if baseline else ("shadow" if shadow else "rust")
+    rufee.configure(mode=mode, fallback=not strict)
     peewee.Context = rufee.Context  # assertSQL() / __sql__() path
     peewee.Database.context_class = rufee.Context  # execute() path
 
@@ -289,7 +300,7 @@ def main(argv=None):
     args = parse_args(argv)
     if args.strict:
         strict = True
-    elif args.safe:
+    elif args.safe or args.shadow:
         strict = False
     else:
         strict = os.environ.get("RUFEE_FALLBACK", "1") in ("0", "false", "no")
@@ -304,13 +315,14 @@ def main(argv=None):
 
     cleanup_scratch_files()
     configure_backend(args)
-    bind_rufee(strict, args.baseline)
+    bind_rufee(strict, args.baseline, args.shadow)
 
     import peewee
 
     import rufee
 
-    mode_name = "baseline" if args.baseline else ("strict" if strict else "safe")
+    mode_name = ("baseline" if args.baseline else "shadow" if args.shadow
+                 else "strict" if strict else "safe")
     print(f"rufee {rufee.__version__} | peewee {peewee.__version__} | engine={args.engine} | "
           f"mode={mode_name}")
 
@@ -323,8 +335,10 @@ def main(argv=None):
     cleanup_scratch_files()
 
     allowlist = ALLOWLIST[args.engine]
-    # Known gaps are tracked against safe mode; strict and baseline runs ignore them.
-    known = load_known_failures(args.engine) if not (strict or args.baseline) else {}
+    # Known gaps are tracked against safe mode; strict, baseline and shadow runs
+    # ignore them (in shadow mode peewee's render is executed, as in baseline).
+    known = (load_known_failures(args.engine)
+             if not (strict or args.baseline or args.shadow) else {})
     counts, rate, unexpected, allow_pass, known_pass = summarize(result.outcomes, allowlist, known)
     if args.update_known_failures:
         path = write_known_failures(args.engine, result.outcomes)
@@ -340,8 +354,17 @@ def main(argv=None):
     print(f"strict pass rate: {rate:.1%}" if strict else f"pass rate: {rate:.1%}")
     print(f"renders: rust={rufee.stats.rust} fallback={rufee.stats.fallback} "
           f"errors={rufee.stats.errors} rejected={rufee.stats.rejected}")
+    if args.shadow:
+        print(f"shadow: compared={rufee.stats.shadow} mismatch={rufee.stats.mismatch} "
+              f"(sql={rufee.stats.mismatch_sql} params={rufee.stats.mismatch_params}) "
+              f"iterators_replayed={rufee.stats.iterators_replayed} "
+              f"defaults_replayed={rufee.stats.defaults_replayed}")
 
     ok = True
+    if args.shadow and rufee.stats.mismatch and not args.allow_mismatch:
+        ok = False
+        print(f"\n{rufee.stats.mismatch} shadow mismatch(es): Rust rendered queries "
+              "differently from peewee (see the `rufee: shadow mismatch` log records)")
     if unexpected:
         if not strict or args.fail_on_unexpected:
             ok = False
@@ -365,8 +388,7 @@ def main(argv=None):
         Path(args.json).write_text(json.dumps({
             "engine": args.engine, "strict": strict, "elapsed": elapsed,
             "counts": counts, "pass_rate": rate,
-            "stats": {"rust": rufee.stats.rust, "fallback": rufee.stats.fallback,
-                      "errors": rufee.stats.errors, "rejected": rufee.stats.rejected},
+            "stats": rufee.stats.snapshot(),
             "unexpected": unexpected, "allowlisted_passing": allow_pass,
             "known_passing": known_pass,
             "outcomes": {k: list(v) for k, v in result.outcomes.items()},

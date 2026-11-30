@@ -174,8 +174,8 @@ rufee.configure(fallback=False)  # strict
 rufee.configure(log_sql=False)   # no SQL strings in mismatch logs
 ```
 
-Counters live in `rufee.stats` (`rust`, `fallback`, `errors`, `shadow`,
-`mismatch`; `snapshot()` reads them all, `reset()` zeroes them), and rufee
+Counters live in `rufee.stats` (`rust`, `fallback`, `errors`, `rejected`,
+`shadow`, `mismatch`; `snapshot()` reads them all, `reset()` zeroes them), and rufee
 logs on the `rufee` logger: shadow mismatches and Rust errors on queries peewee
 renders fine at `WARNING`, every fallback at `DEBUG`. The WARNING records carry
 their details in `record.rufee`; see
@@ -237,10 +237,16 @@ the gate for testing a new peewee version — pair it with `RUFEE_MODE=shadow`.
 import?
 
 **`stats.fallback` is climbing.** Some node type is not implemented in Rust, or
-the render raised. Both are logged at `DEBUG` on the `rufee` logger with the
-query class and the reason; turn that on to see which. A Rust error on a query
-peewee renders fine is also logged at `WARNING` as `rufee: renderer error`,
-with the application's `callsite`.
+the render raised. Both are logged at `DEBUG` on the `rufee` logger as
+`rufee: fallback`, with the query class, the reason and the application's
+`callsite` in `record.rufee`; turn that on to see which. A Rust error on a
+query peewee renders fine is also counted in `stats.errors` and logged at
+`WARNING` as `rufee: renderer error`.
+
+**`stats.rejected` is not zero.** peewee raised on those queries too, so they
+fail the same way without rufee; the `rufee: fallback` DEBUG records show
+where. An empty `insert_many([])` is the common case: peewee swallows its
+"no rows to insert" error at execute time, so nothing else shows it.
 
 **pip: "not a supported wheel on this platform".** The wheel was built for a
 different platform tag — for `--compatibility linux` wheels, build and install

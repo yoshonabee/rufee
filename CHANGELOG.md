@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+- **`stats.errors` now counts only Rust bugs.** It is incremented only when
+  Rust raised and peewee then rendered the same query fine, which is exactly
+  when `rufee: renderer error` is logged. Before, it also counted queries
+  peewee rejects too (`FOR UPDATE` on sqlite, an empty `insert_many([])`), so a
+  non-zero value did not mean a rufee bug. **Dashboards or alerts on `errors`
+  will see lower values.**
+- **New counter `stats.rejected`**: Rust declined or raised and peewee raised
+  too, so the query is invalid with or without rufee. These queries are no
+  longer counted in `fallback` (nothing was rendered) or `errors`. peewee
+  swallows its own "no rows to insert" error when an empty insert is executed,
+  so this counter is the only trace of those.
+- **Fix: fallbacks were no longer logged.** 0.2.2 dropped the DEBUG record for
+  queries Rust declines. Every fallback, including rejected queries, is logged
+  again at DEBUG, now with a fixed message, `rufee: fallback`, and
+  `query_type`, `reason` and `callsite` in `record.rufee`. The call site is
+  only computed when DEBUG is enabled for the `rufee` logger. This replaces the
+  0.2.1 messages `rufee: fallback for ...` and `rufee: renderer raised ...`.
+- `scripts/run_peewee_tests.py` reports `errors` and `rejected`.
+
 ## 0.2.2
 
 Shadow mode fixes for inserts, more counters for rollouts, and Postgres.

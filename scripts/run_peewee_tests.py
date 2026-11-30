@@ -338,7 +338,8 @@ def main(argv=None):
           f"known={counts['known']} "
           f"| {elapsed:.1f}s")
     print(f"strict pass rate: {rate:.1%}" if strict else f"pass rate: {rate:.1%}")
-    print(f"renders: rust={rufee.stats.rust} fallback={rufee.stats.fallback}")
+    print(f"renders: rust={rufee.stats.rust} fallback={rufee.stats.fallback} "
+          f"errors={rufee.stats.errors} rejected={rufee.stats.rejected}")
 
     ok = True
     if unexpected:
@@ -364,7 +365,8 @@ def main(argv=None):
         Path(args.json).write_text(json.dumps({
             "engine": args.engine, "strict": strict, "elapsed": elapsed,
             "counts": counts, "pass_rate": rate,
-            "stats": {"rust": rufee.stats.rust, "fallback": rufee.stats.fallback},
+            "stats": {"rust": rufee.stats.rust, "fallback": rufee.stats.fallback,
+                      "errors": rufee.stats.errors, "rejected": rufee.stats.rejected},
             "unexpected": unexpected, "allowlisted_passing": allow_pass,
             "known_passing": known_pass,
             "outcomes": {k: list(v) for k, v in result.outcomes.items()},

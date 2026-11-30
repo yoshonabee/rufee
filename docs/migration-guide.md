@@ -264,7 +264,7 @@ render saw:
 Both are counted: `iterators_replayed` per iterator peewee's render consumed,
 `defaults_replayed` per default value handed to the Rust render.
 
-**Use rufee 0.2.4 or newer for shadow mode.** Up to 0.2.3, shadow mode rendered
+**Use a rufee release newer than 0.2.3 for shadow mode.** Up to 0.2.3, shadow mode rendered
 with Rust first, so a one-shot iterator other than insert rows (a
 `Case(field, (... for ...))` in an `UPDATE` or `ORDER BY`, for example) was
 empty by the time peewee rendered the executed query: the query failed

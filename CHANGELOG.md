@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.4
+## Unreleased
 
 Shadow mode renders with peewee first and replays one-shot input to Rust.
 **Upgrade before running shadow mode**: up to 0.2.3, shadow mode could break

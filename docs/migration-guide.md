@@ -60,14 +60,19 @@ Per process, cumulative since start (or since `rufee.stats.reset()`).
 | `mismatch_sql` | of `mismatch`, the SQL strings differed | **0** |
 | `mismatch_params` | of `mismatch`, the SQL was identical but the parameters differed | **0** |
 | `fallback` | Rust declined or raised; peewee rendered the query | low, steady |
-| `errors` | of `fallback`, the ones where Rust raised instead of declining | see below |
+| `errors` | of `fallback`, the ones where Rust raised instead of declining: a rufee bug | **0** |
+| `rejected` | Rust declined or raised and peewee raised too: the query itself is invalid | whatever your code does |
 | `inserts_materialized` | shadow mode turned an insert's one-shot rows into a list (see *Inserts in shadow mode*) | whatever your code does |
 | `defaults_replayed` | shadow mode gave peewee's render a callable default value recorded during the Rust render | whatever your code does |
 
-`errors` counts both kinds of Rust exceptions: ones peewee raises too (an
-invalid query, such as `FOR UPDATE` on sqlite, which the caller sees either
-way) and genuine Rust bugs. Only the second kind is logged at WARNING, so watch
-the log, not the counter, for those.
+`errors` counts only Rust exceptions on queries peewee renders fine, the same
+queries logged as `rufee: renderer error`. When peewee raises too, the query is
+invalid with or without rufee (`FOR UPDATE` on sqlite, an empty
+`insert_many([])`) and it is counted in `rejected` instead, not in `fallback`
+or `errors`. The caller usually sees peewee's exception, but not always: peewee
+swallows its own "no rows to insert" error when an empty insert is executed, so
+a steady `rejected` count with no visible errors is normal for code that runs
+`insert_many` on lists that can be empty.
 
 `mismatch_sql` and `mismatch_params` split `mismatch` so a dashboard shows the
 kind without opening the logs. A SQL mismatch is a rendering difference
@@ -153,17 +158,19 @@ LOGGING["loggers"]["rufee"] = {"level": "WARNING"}
 |---|---|---|
 | `rufee: shadow mismatch` | WARNING | Rust and peewee rendered the same query differently |
 | `rufee: renderer error` | WARNING | Rust raised on a query peewee renders fine (a rufee bug; peewee's result was used) |
-| `rufee: fallback for ...` / `rufee: renderer raised ...` | DEBUG | every fallback, with the reason |
+| `rufee: fallback` | DEBUG | every fallback and rejected query, with the reason, logged before peewee renders |
 | `rufee: peewee X is not supported ...` | WARNING | the version gate fired at import; rufee is a pass-through |
 
-The two WARNING messages are fixed strings, so they can be counted and grouped.
-Their details are in one `extra` attribute, `record.rufee`, a dict:
+The WARNING messages and `rufee: fallback` are fixed strings, so they can be
+counted and grouped. Their details are in one `extra` attribute,
+`record.rufee`, a dict:
 
 | key | in | content |
 |---|---|---|
-| `query_type` | both | query class, e.g. `ModelSelect`, `Insert` |
-| `callsite` | both | `file:line in function` of the first frame outside peewee, playhouse and rufee: the application code that ran the query |
+| `query_type` | all | query class, e.g. `ModelSelect`, `Insert` |
+| `callsite` | all | `file:line in function` of the first frame outside peewee, playhouse and rufee: the application code that ran the query |
 | `error` | renderer error | `ExceptionType: message` |
+| `reason` | fallback | `ExceptionType: message` of what Rust raised (`Unsupported: ...` when it declined) |
 | `diff` | mismatch | `"sql"` or `"params"` |
 | `offset`, `rust_sql_length`, `peewee_sql_length`, `rust_param_count`, `peewee_param_count` | mismatch, `diff="sql"` | first differing character, both lengths, both parameter counts |
 | `rust_excerpt`, `peewee_excerpt` | mismatch, `diff="sql"`, `log_sql` on | 60 characters either side of the first difference |
@@ -253,9 +260,10 @@ reasonable default: it covers weekly jobs; include a month boundary if you have
 monthly jobs):
 
 - `mismatch` stayed at 0 (both `mismatch_sql` and `mismatch_params`);
-- no `rufee: renderer error` warnings;
+- `errors` stayed at 0 and there were no `rufee: renderer error` warnings;
 - `fallback` is low and explained (run with the `rufee` logger at DEBUG for a
-  while to see which node types or errors cause it);
+  while: the `rufee: fallback` records name the query type, the reason and the
+  call site);
 - `shadow_peewee_ns / shadow_rust_ns` shows a speed-up worth the switch.
 
 ### Triaging a mismatch

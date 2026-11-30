@@ -125,7 +125,32 @@ def test_renderer_exception_falls_back(db, Item, monkeypatch, caplog):
         assert db.get_sql_context().sql(q).query() == _reference(q)
     assert rufee.stats.fallback == 1
     assert rufee.stats.errors == 1
-    assert "rust exploded" in caplog.text
+    assert rufee.stats.rejected == 0
+    [record] = _rufee_records(caplog, "rufee: fallback")
+    assert record.levelno == logging.DEBUG
+    assert record.rufee["reason"] == "RuntimeError: rust exploded"
+
+
+def test_unsupported_fallback_is_logged_at_debug(db, Item, unsupported_native, caplog):
+    with caplog.at_level(logging.DEBUG, logger="rufee"):
+        db.get_sql_context().sql(Item.select()).query()
+    [record] = _rufee_records(caplog, "rufee: fallback")
+    assert record.levelno == logging.DEBUG
+    assert record.rufee["query_type"] == "ModelSelect"
+    assert record.rufee["reason"] == "Unsupported: forced by test"
+    assert record.rufee["callsite"].startswith(__file__)
+    assert rufee.stats.errors == 0
+
+
+def test_fallback_log_is_skipped_above_debug(db, Item, unsupported_native, monkeypatch):
+    monkeypatch.setattr(_context, "_callsite",
+                        lambda: pytest.fail("callsite computed with DEBUG off"))
+    logging.getLogger("rufee").setLevel(logging.INFO)
+    try:
+        db.get_sql_context().sql(Item.select()).query()
+    finally:
+        logging.getLogger("rufee").setLevel(logging.NOTSET)
+    assert rufee.stats.fallback == 1
 
 
 def test_renderer_exception_peewee_renders_is_a_warning(db, Item, monkeypatch, caplog):
@@ -153,10 +178,33 @@ def test_expected_errors_are_not_warned(db, Item, caplog):
 
 def test_expected_errors_come_from_peewee_too(db, Item):
     # sqlite has no FOR UPDATE: Rust raises ValueError, the fallback re-renders
-    # with peewee, which raises the same ValueError. Same behaviour, one fallback.
+    # with peewee, which raises the same ValueError. Same behaviour; counted as
+    # rejected, not as a Rust error or a fallback.
     with pytest.raises(ValueError):
         db.get_sql_context().sql(Item.select().for_update()).query()
-    assert rufee.stats.errors == 1
+    assert rufee.stats.rejected == 1
+    assert rufee.stats.errors == 0
+    assert rufee.stats.fallback == 0
+
+
+def test_rejected_query_is_logged_at_debug(db, Item, caplog):
+    with caplog.at_level(logging.DEBUG, logger="rufee"), pytest.raises(ValueError):
+        db.get_sql_context().sql(Item.select().for_update()).query()
+    [record] = _rufee_records(caplog, "rufee: fallback")
+    assert record.rufee["reason"].startswith("ValueError: ")
+
+
+def test_empty_insert_many_is_rejected_quietly(db, Item, caplog):
+    # peewee's Insert swallows its own "no rows to insert" at execute time, so
+    # the caller sees nothing; the counter and the DEBUG record still do.
+    db.connect()
+    db.create_tables([Item])
+    with caplog.at_level(logging.WARNING, logger="rufee"):
+        assert Item.insert_many([]).execute() is None
+    assert _rufee_records(caplog, "rufee: renderer error") == []
+    assert rufee.stats.rejected == 1
+    assert rufee.stats.errors == 0
+    assert rufee.stats.fallback == 0
 
 
 def test_renderer_exception_in_strict_mode_propagates(db, Item, monkeypatch):
@@ -352,7 +400,7 @@ def test_stats_snapshot(db, Item):
     snap = rufee.stats.snapshot()
     assert snap.pop("rust_ns") > 0
     assert snap == {
-        "rust": 1, "fallback": 0, "errors": 0, "shadow": 0, "mismatch": 0,
+        "rust": 1, "fallback": 0, "errors": 0, "rejected": 0, "shadow": 0, "mismatch": 0,
         "mismatch_sql": 0, "mismatch_params": 0,
         "fallback_ns": 0, "shadow_rust_ns": 0, "shadow_peewee_ns": 0,
         "inserts_materialized": 0, "defaults_replayed": 0,

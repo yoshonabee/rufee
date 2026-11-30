@@ -52,8 +52,9 @@ class Stats:
     """
 
     rust: int = 0        # queries rendered by Rust and returned
-    fallback: int = 0    # queries rendered by peewee after Rust declined
-    errors: int = 0      # of those, fallbacks caused by a non-Unsupported exception
+    fallback: int = 0    # queries rendered by peewee after Rust declined or raised
+    errors: int = 0      # of those, Rust raised (not Unsupported): a Rust bug
+    rejected: int = 0    # Rust declined or raised and peewee raised too: an invalid query
     shadow: int = 0      # shadow comparisons performed
     mismatch: int = 0    # shadow comparisons that differed
     mismatch_sql: int = 0     # of those, the SQL strings differed
@@ -87,7 +88,7 @@ class Stats:
 
 
 _COUNTERS = (
-    "rust", "fallback", "errors", "shadow", "mismatch",
+    "rust", "fallback", "errors", "rejected", "shadow", "mismatch",
     "mismatch_sql", "mismatch_params",
     "rust_ns", "fallback_ns", "shadow_rust_ns", "shadow_peewee_ns",
     "inserts_materialized", "defaults_replayed",
@@ -384,14 +385,13 @@ class Context(_PeeweeContext):
             return self._fallback(query, exc)
         except Exception as exc:  # noqa: BLE001 - any Rust-side failure is a fallback
             # Usually a legitimate error peewee raises too (ValueError from an
-            # on-conflict hook, "FOR UPDATE not supported", ...): peewee's own
-            # renderer raises it again during the fallback and the caller sees
-            # it. When peewee renders the query fine instead, the Rust side has
-            # a bug: the result is still correct, but it is worth a warning.
-            stats._bump("errors")
-            log.debug("rufee: renderer raised %r for %s; falling back",
-                      exc, type(query).__name__)
-            self._fallback(query, exc)
+            # on-conflict hook, "FOR UPDATE not supported", "no rows to
+            # insert", ...): peewee's own renderer raises it again during the
+            # fallback, the caller usually sees it, and it is counted in `rejected`.
+            # When peewee renders the query fine instead, the Rust side has a
+            # bug: the result is still correct, but it is counted in `errors`
+            # and worth a warning.
+            self._fallback(query, exc, rust_error=True)
             log.warning("rufee: renderer error", extra={"rufee": {
                 "query_type": type(query).__name__,
                 "callsite": _callsite(),
@@ -427,14 +427,29 @@ class Context(_PeeweeContext):
         self._values.extend(params)
         return self
 
-    def _fallback(self, query, exc):
+    def _fallback(self, query, exc, *, rust_error=False):
         if not _config.fallback:
             raise exc
+        # Logged before peewee renders, so a query peewee rejects is logged too.
+        # Some of those never reach the caller: peewee's Insert swallows its own
+        # "no rows to insert" error at execute time.
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug("rufee: fallback", extra={"rufee": {
+                "query_type": type(query).__name__,
+                "callsite": _callsite(),
+                "reason": f"{type(exc).__name__}: {exc}",
+            }})
         start = perf_counter_ns()
         try:
-            return super().sql(query)
-        finally:
-            stats._add(fallback=1, fallback_ns=perf_counter_ns() - start)
+            result = super().sql(query)
+        except Exception:
+            stats._bump("rejected")
+            raise
+        counts = {"fallback": 1, "fallback_ns": perf_counter_ns() - start}
+        if rust_error:
+            counts["errors"] = 1
+        stats._add(**counts)
+        return result
 
 _config.mode = _env_mode()
 _config.fallback = _env_fallback()

@@ -154,17 +154,18 @@ including peewee's `tests.pwasyncio`):
 | lane | result | queries rendered by Rust |
 |---|---|---|
 | sqlite, strict | **1835 / 1835 pass** (100%), 385 skipped | 13,157, 0 fallbacks |
-| sqlite, safe | 1835 / 1835 pass | 13,157, 14 fallbacks* |
+| sqlite, safe | 1835 / 1835 pass | 13,157, 0 fallbacks, 14 rejected* |
 | MySQL 8, strict | **1865 / 1865 pass** (100%), 355 skipped | 13,580, 0 fallbacks |
-| MySQL 8, safe | 1865 / 1865 pass | 13,580, 12 fallbacks* |
+| MySQL 8, safe | 1865 / 1865 pass | 13,580, 0 fallbacks, 12 rejected* |
 | Postgres 17 (psycopg2), strict | **1951 / 1951 pass** (100%), 353 skipped | 14,430, 0 fallbacks |
-| Postgres 17 (psycopg2), safe | 1951 / 1951 pass | 14,430, 12 fallbacks* |
+| Postgres 17 (psycopg2), safe | 1951 / 1951 pass | 14,430, 0 fallbacks, 12 rejected* |
 | Postgres 17 (psycopg 3), strict | **1949 / 1949 pass** (100%), 355 skipped | 14,404, 0 fallbacks |
-| Postgres 17 (psycopg 3), safe | 1949 / 1949 pass | 14,404, 12 fallbacks* |
+| Postgres 17 (psycopg 3), safe | 1949 / 1949 pass | 14,404, 0 fallbacks, 12 rejected* |
 
-\* safe-mode fallbacks are queries where the Rust renderer raised the same
-error peewee raises (`ValueError` from an on-conflict hook, `FOR UPDATE` on
-sqlite); the fallback re-renders with peewee, which raises it again.
+\* rejected queries are ones where the Rust renderer raised the same error
+peewee raises (`ValueError` from an on-conflict hook, `FOR UPDATE` on sqlite);
+the fallback re-renders with peewee, which raises it again, as the tests
+expect.
 
 The baseline (`--baseline`, rufee off) is clean with **unmodified** peewee
 4.5.3 on every lane, so the allow-list of pre-existing failures is empty.

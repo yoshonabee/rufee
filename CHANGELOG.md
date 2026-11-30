@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.2.3
+
+Counters and logs that tell rufee bugs apart from invalid queries.
+**Monitoring change**: `stats.errors` and `stats.fallback` no longer include
+queries peewee rejects too; those are counted in the new `stats.rejected`.
 
 - **`stats.errors` now counts only Rust bugs.** It is incremented only when
   Rust raised and peewee then rendered the same query fine, which is exactly

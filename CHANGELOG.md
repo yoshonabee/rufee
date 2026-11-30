@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **More counters in `rufee.stats`** (all in `snapshot()`, all cleared by
+  `reset()`):
+  - `mismatch_sql` / `mismatch_params` split `mismatch` by what differed.
+  - `shadow_rust_ns` / `shadow_peewee_ns`: time each renderer spent on the
+    queries counted in `shadow`; their ratio is the speed-up on the
+    application's own queries. `rust_ns` / `fallback_ns`: render time of the
+    queries counted in `rust` and `fallback`.
+  - `inserts_materialized` / `defaults_replayed`: how often shadow mode's
+    insert handling (below) was used.
 - **Fix (shadow mode): inserts with one-shot rows were lost.**
   `insert_many(generator)`, `insert_many(zip(...), fields=...)` and
   `Model.bulk_create` hand the query an iterator; the Rust render consumed it

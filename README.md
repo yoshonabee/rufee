@@ -285,8 +285,11 @@ make peewee-src  # check out peewee's test-suite at the supported tag
 Configuration at runtime: `RUFEE_MODE=rust|shadow|off` (default `rust`),
 `RUFEE_FALLBACK=1|0` (default `1`; `0` makes unsupported nodes raise
 `rufee.Unsupported`), or `rufee.configure(mode=..., fallback=...)`. Counters
-live in `rufee.stats`; shadow-mode mismatches are logged on the `rufee`
-logger at WARNING (see [`docs/migration-guide.md`](docs/migration-guide.md)).
+live in `rufee.stats` (`rufee.stats.snapshot()` reads them all): queries
+rendered, fallbacks, shadow comparisons and mismatches, and render time per
+renderer, so shadow mode measures the speed-up on your own queries before you
+switch. Shadow-mode mismatches are logged on the `rufee` logger at WARNING (see
+[`docs/migration-guide.md`](docs/migration-guide.md)).
 
 ## License
 

@@ -349,9 +349,52 @@ def test_reference_render_survives_rebinding_peewee_context(db, Item, monkeypatc
 
 def test_stats_snapshot(db, Item):
     db.get_sql_context().sql(Item.select()).query()
-    assert rufee.stats.snapshot() == {
+    snap = rufee.stats.snapshot()
+    assert snap.pop("rust_ns") > 0
+    assert snap == {
         "rust": 1, "fallback": 0, "errors": 0, "shadow": 0, "mismatch": 0,
+        "mismatch_sql": 0, "mismatch_params": 0,
+        "fallback_ns": 0, "shadow_rust_ns": 0, "shadow_peewee_ns": 0,
+        "inserts_materialized": 0, "defaults_replayed": 0,
     }
+
+
+def test_stats_reset_clears_every_counter(db, Item):
+    rufee.configure(mode="shadow")
+    db.get_sql_context().sql(Item.select()).query()
+    rufee.stats.reset()
+    assert set(rufee.stats.snapshot().values()) == {0}
+
+
+def test_shadow_times_both_renders(db, Item):
+    rufee.configure(mode="shadow")
+    db.get_sql_context().sql(Item.select()).query()
+    assert rufee.stats.shadow_rust_ns > 0
+    assert rufee.stats.shadow_peewee_ns > 0
+    # Shadow renders are not counted as Rust-mode renders.
+    assert rufee.stats.rust == rufee.stats.rust_ns == 0
+
+
+def test_fallback_is_timed(db, Item, unsupported_native):
+    db.get_sql_context().sql(Item.select()).query()
+    assert rufee.stats.fallback == 1
+    assert rufee.stats.fallback_ns > 0
+    assert rufee.stats.rust_ns == 0
+
+
+@pytest.mark.parametrize("rust_result, kind", [
+    (lambda q: ("SELECT wrong", list(_reference(q)[1])), "mismatch_sql"),
+    (lambda q: (_reference(q)[0], ["wrong"]), "mismatch_params"),
+])
+def test_shadow_mismatch_counted_by_kind(db, Item, monkeypatch, rust_result, kind):
+    rufee.configure(mode="shadow")
+    q = Item.select().where(Item.name == "a")
+    monkeypatch.setattr(_context._native, "render", lambda *a, **k: rust_result(q))
+    db.get_sql_context().sql(q).query()
+    other = {"mismatch_sql", "mismatch_params"} - {kind}
+    assert rufee.stats.mismatch == 1
+    assert getattr(rufee.stats, kind) == 1
+    assert getattr(rufee.stats, other.pop()) == 0
 
 
 def test_callsite_skips_peewee_frames(db, Item, monkeypatch, caplog):
@@ -406,6 +449,7 @@ def test_shadow_insert_with_callable_default_is_not_a_mismatch(db, Event, caplog
     # values the Rust render generated instead of calling the default again.
     assert Event.default_calls["n"] == 3
     assert sorted(e.id for e in Event.select()) == ["id-1", "id-2", "id-3"]
+    assert rufee.stats.defaults_replayed == 3
 
 
 def test_rust_mode_calls_defaults_once_per_row(db, Event):
@@ -508,6 +552,7 @@ def test_insert_many_with_iterator_rows_writes_every_row(db, Item, rows, mode):
     Item.insert_many(rows()).execute()
     assert sorted(i.name for i in Item.select()) == sorted(expected)
     assert rufee.stats.mismatch == 0
+    assert rufee.stats.inserts_materialized == (1 if mode == "shadow" else 0)
 
 
 @pytest.mark.parametrize("mode", ["rust", "shadow"])

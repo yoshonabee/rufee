@@ -57,13 +57,50 @@ Per process, cumulative since start (or since `rufee.stats.reset()`).
 | `rust` | a query was rendered by Rust and that result was used (`rust` mode) | most queries |
 | `shadow` | a query was rendered both ways and compared (`shadow` mode) | most queries |
 | `mismatch` | the comparison differed; peewee's result was used | **0** |
+| `mismatch_sql` | of `mismatch`, the SQL strings differed | **0** |
+| `mismatch_params` | of `mismatch`, the SQL was identical but the parameters differed | **0** |
 | `fallback` | Rust declined or raised; peewee rendered the query | low, steady |
 | `errors` | of `fallback`, the ones where Rust raised instead of declining | see below |
+| `inserts_materialized` | shadow mode turned an insert's one-shot rows into a list (see *Inserts in shadow mode*) | whatever your code does |
+| `defaults_replayed` | shadow mode gave peewee's render a callable default value recorded during the Rust render | whatever your code does |
 
 `errors` counts both kinds of Rust exceptions: ones peewee raises too (an
 invalid query, such as `FOR UPDATE` on sqlite, which the caller sees either
 way) and genuine Rust bugs. Only the second kind is logged at WARNING, so watch
 the log, not the counter, for those.
+
+`mismatch_sql` and `mismatch_params` split `mismatch` so a dashboard shows the
+kind without opening the logs. A SQL mismatch is a rendering difference
+(parentheses, quoting, clause order). A params mismatch with identical SQL is
+a value in the wrong position or converted differently (column order in
+`insert_many`, a `db_value` converter); it can write wrong data without any SQL
+difference.
+
+`inserts_materialized` and `defaults_replayed` show that the shadow-mode insert
+handling is exercised: a non-zero value together with `mismatch_params` at 0
+means those inserts were compared and agreed, rather than never reached.
+
+#### Render time
+
+Four more counters add up render time in nanoseconds (`time.perf_counter_ns`),
+for the queries counted by their namesake:
+
+| counter | time spent | mode |
+|---|---|---|
+| `shadow_rust_ns` | rendering with Rust the queries counted in `shadow` | shadow |
+| `shadow_peewee_ns` | rendering with peewee the same queries | shadow |
+| `rust_ns` | rendering with Rust the queries counted in `rust` | rust |
+| `fallback_ns` | rendering with peewee the queries counted in `fallback` | rust, shadow |
+
+`shadow_peewee_ns / shadow_rust_ns` is the speed-up on your own queries, measured
+on the same set of queries before you switch. `shadow_rust_ns / shadow` is the
+average cost shadow mode adds to each query. After the switch, `rust_ns / rust`
+is the average render time, and `fallback_ns` shows how much time still goes to
+peewee. Time spent on a Rust attempt that then falls back is not counted.
+
+Exported as counters, the per-second rate of a `*_ns` counter is nanoseconds of
+rendering per second; divide by the rate of its namesake for a per-query
+average.
 
 Counters are plain integers in each process. To get them into a metrics system,
 send the delta periodically:
@@ -183,7 +220,7 @@ by peewee; the two are compared and **peewee's result is executed**, so
 behaviour cannot change. The cost is the Rust render on top of peewee's: with
 rufee 4–8x faster than peewee (see the README's benchmark), rendering takes
 about 12–25% longer than plain peewee. Rendering is a small part of a query's
-wall-clock time.
+wall-clock time. `shadow_rust_ns` measures the added cost on your traffic.
 
 Turn it on everywhere queries are built, not only in the web tier: batch jobs,
 background workers and admin tools tend to build the unusual shapes.
@@ -203,7 +240,10 @@ both so that the executed result is what plain peewee would have produced:
   records the values the Rust render got and gives the same ones to peewee's
   render, so each default still runs once per row.
 
-**Use a rufee release newer than 0.2.1 for shadow mode.** In 0.2.1 and earlier, shadow
+Both are counted: `inserts_materialized` per insert whose rows were turned
+into a list, `defaults_replayed` per default value handed to peewee's render.
+
+**Use rufee 0.2.2 or newer for shadow mode.** In 0.2.1 and earlier, shadow
 mode broke inserts with one-shot rows (peewee raised "no rows to insert", or
 nothing was written) and reported every insert with a callable default as a
 mismatch. `rust` mode was not affected.
@@ -212,10 +252,11 @@ mismatch. `rust` mode was not affected.
 reasonable default: it covers weekly jobs; include a month boundary if you have
 monthly jobs):
 
-- `mismatch` stayed at 0;
+- `mismatch` stayed at 0 (both `mismatch_sql` and `mismatch_params`);
 - no `rufee: renderer error` warnings;
 - `fallback` is low and explained (run with the `rufee` logger at DEBUG for a
-  while to see which node types or errors cause it).
+  while to see which node types or errors cause it);
+- `shadow_peewee_ns / shadow_rust_ns` shows a speed-up worth the switch.
 
 ### Triaging a mismatch
 
@@ -252,7 +293,8 @@ kind of background job) and compare error rates before switching the rest.
 
 Keep the counters and the WARNING logs in place: `mismatch` stops being
 measured in `rust` mode, but `renderer error` warnings and `fallback` counts
-still are.
+still are. `rust_ns / rust` should land near the per-query `shadow_rust_ns /
+shadow` measured in phase 1.
 
 ## Rolling back
 

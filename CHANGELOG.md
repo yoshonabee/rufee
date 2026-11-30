@@ -32,6 +32,14 @@ not affected by that bug.
   passed to the driver unchanged, as peewee passes them.
 - **Callable insert defaults are recorded during peewee's render** and replayed
   to Rust (the reverse of 0.2.2), so each default still runs once per row.
+- **Fix: shadow mode and one query rendered by several threads at once.** The
+  callable-default replay installed its hook on the caller's query object, so
+  concurrent renders of the same object (a query kept at module level) used
+  each other's recorded values, reported false params mismatches, and could
+  leave the hook installed for good. Shadow mode now renders a private shallow
+  clone when it replays defaults. Queries holding one-shot iterators are
+  rendered one at a time (a re-entrant lock), so concurrent renders cannot
+  leave a stand-in in the caller's query.
 - **Counter rename**: `stats.inserts_materialized` is replaced by
   `stats.iterators_replayed`, the number of one-shot iterators peewee's render
   consumed and Rust was given a replay of. `stats.rejected` in shadow mode now

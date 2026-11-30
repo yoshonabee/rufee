@@ -261,6 +261,11 @@ _LEAF_NODES = (peewee.Field, peewee.Table, peewee.Model, peewee.Entity)
 _SCALARS = (str, bytes, bytearray, int, float, bool, type(None))
 
 
+# Held while a query's iterators are swapped (shadow mode, queries holding
+# one-shot input only). Re-entrant: a callable default may run a query.
+_ONESHOT_LOCK = threading.RLock()
+
+
 class _OneShots:
     """Make every one-shot iterator in a query survive two renders.
 
@@ -412,9 +417,12 @@ class _DefaultReplay:
     render, which is the one executed, and hands the same values, in the same
     order per column, to the Rust render.
 
-    The override is an attribute on the query instance, not a change to
-    ``model._meta.defaults``, which every thread inserting into the table
-    shares. Both renderers look ``get_default_data`` up on the instance.
+    The override is an attribute on a private shallow clone of the query
+    (``self.query``), which both renders use instead of the caller's query: not
+    a change to ``model._meta.defaults``, which every thread inserting into the
+    table shares, and not an attribute on the caller's query, which several
+    threads may render at once. Both renderers look ``get_default_data`` up on
+    the instance.
     """
 
     _MISSING = object()
@@ -430,6 +438,7 @@ class _DefaultReplay:
         if not defaults or not any(isinstance(v, Callable) for v in defaults.values()):
             return
         self.active = True
+        self.query = query.clone()
         self.recording = {}
         self.replaying = {}
         for column, value in defaults.items():
@@ -639,8 +648,21 @@ class Context(_PeeweeContext):
         """
         state = self.state
         settings = state.settings
-        oneshots = _OneShots(query)
         defaults = _DefaultReplay(query)
+        query = defaults.query  # a private clone when defaults are replayed
+        oneshots = _OneShots(query)
+        if not oneshots:
+            return self._shadow_renders(query, oneshots, defaults)
+        # Swapping iterators edits nodes the caller owns. Two threads rendering
+        # the same query at once would each take the other's stand-in for the
+        # original and could leave one installed, so these renders take turns
+        # and walk the tree again once they hold the lock.
+        with _ONESHOT_LOCK:
+            return self._shadow_renders(query, _OneShots(query), defaults)
+
+    def _shadow_renders(self, query, oneshots, defaults):
+        state = self.state
+        settings = state.settings
         try:
             oneshots.record()
             with defaults.record():

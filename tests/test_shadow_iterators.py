@@ -453,7 +453,7 @@ def _one_shot(node, make, seen=None):
     return swapped
 
 
-def _check_one_shot(query, dialect, kind):
+def _check_one_shot(query, dialect, kind, mode="shadow"):
     opts = diff.DIALECTS[dialect]
     try:
         expected = diff._render(peewee.Context, query, opts)
@@ -461,9 +461,12 @@ def _check_one_shot(query, dialect, kind):
         assume(False)
     swapped = _one_shot(query, _ONE_SHOT[kind])
     event(f"one-shot inputs: {min(swapped, 3)}{'+' if swapped > 3 else ''}")
-    rufee.configure(mode="shadow", fallback=True)
+    rufee.configure(mode=mode, fallback=True)
     rufee.stats.reset()
     got = diff._render(rufee.Context, query, opts)
+    if mode == "rust":
+        # One render: Rust consumes the one-shot input itself, as peewee would.
+        assert rufee.stats.fallback == 0
     assert got[0] == expected[0]
     assert diff._typed(got[1]) == diff._typed(expected[1])
     assert rufee.stats.mismatch == 0
@@ -471,27 +474,28 @@ def _check_one_shot(query, dialect, kind):
 
 
 _kinds = st.sampled_from(sorted(_ONE_SHOT))
+_modes = st.sampled_from(["rust", "shadow"])
 
 
 @diff.SETTINGS
-@given(query=diff.select_query(), dialect=diff.dialects, kind=_kinds)
-def test_shadow_one_shot_select(query, dialect, kind):
-    _check_one_shot(query, dialect, kind)
+@given(query=diff.select_query(), dialect=diff.dialects, kind=_kinds, mode=_modes)
+def test_one_shot_select(query, dialect, kind, mode):
+    _check_one_shot(query, dialect, kind, mode)
 
 
 @diff.SETTINGS
-@given(query=diff.source_subquery_select(), dialect=diff.dialects, kind=_kinds)
-def test_shadow_one_shot_sources(query, dialect, kind):
-    _check_one_shot(query, dialect, kind)
+@given(query=diff.source_subquery_select(), dialect=diff.dialects, kind=_kinds, mode=_modes)
+def test_one_shot_sources(query, dialect, kind, mode):
+    _check_one_shot(query, dialect, kind, mode)
 
 
 @diff.SETTINGS
-@given(query=diff.insert_query(), dialect=diff.dialects, kind=_kinds)
-def test_shadow_one_shot_insert(query, dialect, kind):
-    _check_one_shot(query, dialect, kind)
+@given(query=diff.insert_query(), dialect=diff.dialects, kind=_kinds, mode=_modes)
+def test_one_shot_insert(query, dialect, kind, mode):
+    _check_one_shot(query, dialect, kind, mode)
 
 
 @diff.SETTINGS
-@given(query=diff.update_query(), dialect=diff.dialects, kind=_kinds)
-def test_shadow_one_shot_update(query, dialect, kind):
-    _check_one_shot(query, dialect, kind)
+@given(query=diff.update_query(), dialect=diff.dialects, kind=_kinds, mode=_modes)
+def test_one_shot_update(query, dialect, kind, mode):
+    _check_one_shot(query, dialect, kind, mode)

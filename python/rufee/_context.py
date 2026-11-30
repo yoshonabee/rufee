@@ -6,6 +6,7 @@ import logging
 import os
 import sys
 import threading
+from time import perf_counter_ns
 from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -43,22 +44,41 @@ class _Config:
 
 @dataclass
 class Stats:
-    """Counters, mostly for tests and for shadow-mode monitoring."""
+    """Counters, mostly for tests and for shadow-mode monitoring.
+
+    The ``*_ns`` counters add up render time in nanoseconds (``perf_counter_ns``)
+    for the queries counted by their namesake, so ``shadow_peewee_ns /
+    shadow_rust_ns`` is the speedup on the application's own queries.
+    """
 
     rust: int = 0        # queries rendered by Rust and returned
     fallback: int = 0    # queries rendered by peewee after Rust declined
     errors: int = 0      # of those, fallbacks caused by a non-Unsupported exception
     shadow: int = 0      # shadow comparisons performed
     mismatch: int = 0    # shadow comparisons that differed
+    mismatch_sql: int = 0     # of those, the SQL strings differed
+    mismatch_params: int = 0  # of those, same SQL but the parameters differed
+    rust_ns: int = 0          # Rust render time of the queries counted in `rust`
+    fallback_ns: int = 0      # peewee render time of the queries counted in `fallback`
+    shadow_rust_ns: int = 0   # Rust render time of the queries counted in `shadow`
+    shadow_peewee_ns: int = 0  # peewee render time of the same queries
+    inserts_materialized: int = 0  # shadow inserts whose one-shot rows were made a list
+    defaults_replayed: int = 0     # callable default values replayed to peewee in shadow
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def _bump(self, name: str) -> None:
         with self._lock:
             setattr(self, name, getattr(self, name) + 1)
 
+    def _add(self, **deltas: int) -> None:
+        with self._lock:
+            for name, delta in deltas.items():
+                setattr(self, name, getattr(self, name) + delta)
+
     def reset(self) -> None:
         with self._lock:
-            self.rust = self.fallback = self.errors = self.shadow = self.mismatch = 0
+            for name in _COUNTERS:
+                setattr(self, name, 0)
 
     def snapshot(self) -> dict[str, int]:
         """All counters, read together under the lock."""
@@ -66,7 +86,12 @@ class Stats:
             return {name: getattr(self, name) for name in _COUNTERS}
 
 
-_COUNTERS = ("rust", "fallback", "errors", "shadow", "mismatch")
+_COUNTERS = (
+    "rust", "fallback", "errors", "shadow", "mismatch",
+    "mismatch_sql", "mismatch_params",
+    "rust_ns", "fallback_ns", "shadow_rust_ns", "shadow_peewee_ns",
+    "inserts_materialized", "defaults_replayed",
+)
 
 
 stats = Stats()
@@ -136,7 +161,7 @@ def _reference_render(query, scope, parentheses, settings):
     return ctx.sql(query).query()
 
 
-def _materialize_insert_rows(query) -> None:
+def _materialize_insert_rows(query) -> bool:
     """Turn one-shot insert rows into a list before shadow mode renders twice.
 
     ``insert_many(generator)``, ``insert_many(zip(...), fields=...)`` and
@@ -148,6 +173,8 @@ def _materialize_insert_rows(query) -> None:
     rows = getattr(query, "_insert", None)
     if isinstance(rows, Iterator):
         query._insert = list(rows)
+        return True
+    return False
 
 
 class _DefaultReplay:
@@ -171,6 +198,7 @@ class _DefaultReplay:
     def __init__(self, query):
         self.query = query
         self.active = False
+        self.replayed = 0  # recorded values handed to the reference render
         get_default_data = getattr(query, "get_default_data", None)
         if get_default_data is None:
             return
@@ -196,13 +224,15 @@ class _DefaultReplay:
             return value
         return record
 
-    @staticmethod
-    def _replayer(default, queue):
+    def _replayer(self, default, queue):
         # An empty queue means the reference render needs more defaults than
         # the Rust render used. A fresh value then makes the params differ, so
         # the disagreement still shows up as a mismatch.
         def replay():
-            return queue.popleft() if queue else default()
+            if queue:
+                self.replayed += 1
+                return queue.popleft()
+            return default()
         return replay
 
     @contextmanager
@@ -337,14 +367,19 @@ class Context(_PeeweeContext):
         settings = state.settings
         replay = None
         if _config.mode == MODE_SHADOW:
-            _materialize_insert_rows(query)
+            if _materialize_insert_rows(query):
+                stats._bump("inserts_materialized")
             replay = _DefaultReplay(query)
         try:
             if replay is None:
+                start = perf_counter_ns()
                 result = _native.render(query, state.scope, state.parentheses, settings)
+                rust_ns = perf_counter_ns() - start
             else:
                 with replay.record():
+                    start = perf_counter_ns()
                     result = _native.render(query, state.scope, state.parentheses, settings)
+                    rust_ns = perf_counter_ns() - start
         except Unsupported as exc:
             return self._fallback(query, exc)
         except Exception as exc:  # noqa: BLE001 - any Rust-side failure is a fallback
@@ -366,15 +401,26 @@ class Context(_PeeweeContext):
 
         if replay is not None:
             with replay.replay():
+                start = perf_counter_ns()
                 ref = _reference_render(query, state.scope, state.parentheses, settings)
-            stats._bump("shadow")
-            if (result[0], list(result[1])) != (ref[0], list(ref[1])):
-                stats._bump("mismatch")
+                peewee_ns = perf_counter_ns() - start
+            counts = {
+                "shadow": 1,
+                "shadow_rust_ns": rust_ns,
+                "shadow_peewee_ns": peewee_ns,
+                "defaults_replayed": replay.replayed,
+            }
+            mismatch = (result[0], list(result[1])) != (ref[0], list(ref[1]))
+            if mismatch:
+                counts["mismatch"] = 1
+                counts["mismatch_sql" if result[0] != ref[0] else "mismatch_params"] = 1
+            stats._add(**counts)
+            if mismatch:
                 log.warning("rufee: shadow mismatch",
                             extra={"rufee": _mismatch_details(query, result, ref)})
             result = ref
         else:
-            stats._bump("rust")
+            stats._add(rust=1, rust_ns=rust_ns)
 
         sql, params = result
         self._sql.append(sql)
@@ -384,10 +430,11 @@ class Context(_PeeweeContext):
     def _fallback(self, query, exc):
         if not _config.fallback:
             raise exc
-        stats._bump("fallback")
-        log.debug("rufee: fallback for %s: %s", type(query).__name__, exc)
-        return super().sql(query)
-
+        start = perf_counter_ns()
+        try:
+            return super().sql(query)
+        finally:
+            stats._add(fallback=1, fallback_ns=perf_counter_ns() - start)
 
 _config.mode = _env_mode()
 _config.fallback = _env_fallback()

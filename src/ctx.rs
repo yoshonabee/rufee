@@ -56,21 +56,23 @@ pub struct Flags {
     pub value_literals: bool,
 }
 
-fn opt_obj(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<Py<PyAny>>> {
+// Keys are interned: `get_item(&str)` would build a new Python string per
+// lookup, and these run on every render.
+fn opt_obj(d: &Bound<'_, PyDict>, key: &Bound<'_, PyString>) -> PyResult<Option<Py<PyAny>>> {
     match d.get_item(key)? {
         Some(v) if v.is_truthy()? => Ok(Some(v.unbind())),
         _ => Ok(None),
     }
 }
 
-fn opt_bool(d: &Bound<'_, PyDict>, key: &str) -> PyResult<bool> {
+fn opt_bool(d: &Bound<'_, PyDict>, key: &Bound<'_, PyString>) -> PyResult<bool> {
     match d.get_item(key)? {
         Some(v) => v.is_truthy(),
         None => Ok(false),
     }
 }
 
-fn opt_str(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<String>> {
+fn opt_str(d: &Bound<'_, PyDict>, key: &Bound<'_, PyString>) -> PyResult<Option<String>> {
     match d.get_item(key)? {
         Some(v) if !v.is_none() => Ok(Some(v.extract()?)),
         _ => Ok(None),
@@ -79,48 +81,69 @@ fn opt_str(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<String>> {
 
 impl Dialect {
     pub fn from_dict(d: &Bound<'_, PyDict>) -> PyResult<Self> {
-        let compound_select_parentheses = match d.get_item("compound_select_parentheses")? {
-            Some(v) if !v.is_none() => Some(v.extract::<i64>()?),
-            _ => None,
-        };
-        let quote = match opt_str(d, "quote")? {
+        let compound_select_parentheses =
+            match d.get_item(intern!(d.py(), "compound_select_parentheses"))? {
+                Some(v) if !v.is_none() => Some(v.extract::<i64>()?),
+                _ => None,
+            };
+        let quote = match opt_str(d, intern!(d.py(), "quote"))? {
             Some(q) => {
                 let mut it = q.chars();
                 (it.next().unwrap_or('"'), it.next().unwrap_or('"'))
             }
             None => ('"', '"'),
         };
-        let operations = match d.get_item("operations")? {
+        let operations = match d.get_item(intern!(d.py(), "operations"))? {
             Some(v) if v.is_truthy()? => Some(v.cast_into::<PyDict>()?.unbind()),
             _ => None,
         };
         Ok(Dialect {
-            param: opt_str(d, "param")?,
+            param: opt_str(d, intern!(d.py(), "param"))?,
             quote,
             operations,
-            nulls_ordering: opt_bool(d, "nulls_ordering")?,
-            limit_max: opt_obj(d, "limit_max")?,
-            for_update: opt_bool(d, "for_update")?,
-            use_concat_function: opt_bool(d, "use_concat_function")?,
+            nulls_ordering: opt_bool(d, intern!(d.py(), "nulls_ordering"))?,
+            limit_max: opt_obj(d, intern!(d.py(), "limit_max"))?,
+            for_update: opt_bool(d, intern!(d.py(), "for_update"))?,
+            use_concat_function: opt_bool(d, intern!(d.py(), "use_concat_function"))?,
             compound_select_parentheses,
-            conflict_statement: opt_obj(d, "conflict_statement")?,
-            conflict_update: opt_obj(d, "conflict_update")?,
-            raw: d.copy()?.unbind(),
+            conflict_statement: opt_obj(d, intern!(d.py(), "conflict_statement"))?,
+            conflict_update: opt_obj(d, intern!(d.py(), "conflict_update"))?,
+            // Not copied: nothing writes to the settings dict during a render,
+            // and every user of `raw` copies it before changing anything.
+            raw: d.clone().unbind(),
         })
+    }
+
+    /// The same dialect, for `as_new()`, without parsing the settings again.
+    fn clone_ref(&self, py: Python<'_>) -> Self {
+        let opt = |o: &Option<Py<PyAny>>| o.as_ref().map(|v| v.clone_ref(py));
+        Dialect {
+            param: self.param.clone(),
+            quote: self.quote,
+            operations: self.operations.as_ref().map(|v| v.clone_ref(py)),
+            nulls_ordering: self.nulls_ordering,
+            limit_max: opt(&self.limit_max),
+            for_update: self.for_update,
+            use_concat_function: self.use_concat_function,
+            compound_select_parentheses: self.compound_select_parentheses,
+            conflict_statement: opt(&self.conflict_statement),
+            conflict_update: opt(&self.conflict_update),
+            raw: self.raw.clone_ref(py),
+        }
     }
 }
 
 impl Flags {
     pub fn from_dict(d: &Bound<'_, PyDict>) -> PyResult<Self> {
         Ok(Flags {
-            converter: opt_obj(d, "converter")?,
-            in_expr: opt_bool(d, "in_expr")?,
-            in_function: opt_bool(d, "in_function")?,
-            bare_subquery: opt_bool(d, "bare_subquery")?,
-            in_projection: opt_bool(d, "in_projection")?,
-            subquery: opt_bool(d, "subquery")?,
-            is_fk_expr: opt_bool(d, "is_fk_expr")?,
-            value_literals: opt_bool(d, "value_literals")?,
+            converter: opt_obj(d, intern!(d.py(), "converter"))?,
+            in_expr: opt_bool(d, intern!(d.py(), "in_expr"))?,
+            in_function: opt_bool(d, intern!(d.py(), "in_function"))?,
+            bare_subquery: opt_bool(d, intern!(d.py(), "bare_subquery"))?,
+            in_projection: opt_bool(d, intern!(d.py(), "in_projection"))?,
+            subquery: opt_bool(d, intern!(d.py(), "subquery"))?,
+            is_fk_expr: opt_bool(d, intern!(d.py(), "is_fk_expr"))?,
+            value_literals: opt_bool(d, intern!(d.py(), "value_literals"))?,
         })
     }
 }
@@ -361,7 +384,7 @@ impl<'py> Ctx<'py> {
             c: self.c,
             sql: String::with_capacity(64),
             values: Vec::new(),
-            dialect: Dialect::from_dict(self.dialect.raw.bind(self.py))?,
+            dialect: self.dialect.clone_ref(self.py),
             state: State {
                 scope: SCOPE_NORMAL,
                 parentheses: false,

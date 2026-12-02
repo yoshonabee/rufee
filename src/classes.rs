@@ -5,7 +5,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::PyType;
 
 macro_rules! classes {
-    ($($field:ident = $module:literal :: $name:literal),* $(,)?) => {
+    ($($field:ident = $module:literal :: $name:literal $(. $attr:literal)*),* $(,)?) => {
         pub struct Classes {
             $(pub $field: Py<PyAny>,)*
         }
@@ -13,7 +13,11 @@ macro_rules! classes {
         impl Classes {
             fn load(py: Python<'_>) -> PyResult<Self> {
                 Ok(Classes {
-                    $($field: py.import($module)?.getattr($name)?.unbind(),)*
+                    $($field: {
+                        let obj = py.import($module)?.getattr($name)?;
+                        $(let obj = obj.getattr($attr)?;)*
+                        obj.unbind()
+                    },)*
                 })
             }
         }
@@ -75,9 +79,20 @@ classes! {
     mapping = "collections.abc"::"Mapping",
     range = "builtins"::"range",
     generator = "types"::"GeneratorType",
+    builtin_bool = "builtins"::"bool",
     datetime = "datetime"::"datetime",
     date = "datetime"::"date",
     time = "datetime"::"time",
+    // Class attributes compared by identity to recognise peewee's own
+    // implementations (see `meta_table` and `convert::plan`).
+    metadata_table = "peewee"::"Metadata"."table",
+    field_db_value = "peewee"::"Field"."db_value",
+    field_adapt = "peewee"::"Field"."adapt",
+    foreign_key_db_value = "peewee"::"ForeignKeyField"."db_value",
+    string_adapt = "peewee"::"_StringField"."adapt",
+    integer_adapt = "peewee"::"IntegerField"."adapt",
+    float_adapt = "peewee"::"FloatField"."adapt",
+    datetime_adapt = "peewee"::"DateTimeField"."adapt",
 }
 
 static CLASSES: PyOnceLock<Classes> = PyOnceLock::new();
@@ -90,6 +105,36 @@ pub fn classes(py: Python<'_>) -> PyResult<&'static Classes> {
 #[inline]
 pub fn isa(obj: &Bound<'_, PyAny>, cls: &Py<PyAny>) -> PyResult<bool> {
     obj.is_instance(cls.bind(obj.py()))
+}
+
+/// `isinstance(obj, collections.abc.Mapping)`. `dict` is registered with the
+/// ABC, so a dict (or a subclass) is answered without its `__instancecheck__`.
+#[inline]
+pub fn is_mapping(obj: &Bound<'_, PyAny>, c: &Classes) -> PyResult<bool> {
+    if obj.is_instance_of::<pyo3::types::PyDict>() {
+        return Ok(true);
+    }
+    isa(obj, &c.mapping)
+}
+
+/// `model._meta.table`. `Metadata.table` is a Python property that returns
+/// `self._table` once it is built; read the attribute directly when the
+/// metadata class still uses that property (`ThreadSafeDatabaseMetadata`, for
+/// one, replaces it) and the table exists.
+pub fn meta_table<'py>(meta: &Bound<'py, PyAny>, c: &Classes) -> PyResult<Bound<'py, PyAny>> {
+    let py = meta.py();
+    if meta
+        .get_type()
+        .getattr(pyo3::intern!(py, "table"))?
+        .is(c.metadata_table.bind(py))
+    {
+        if let Ok(table) = meta.getattr(pyo3::intern!(py, "_table")) {
+            if !table.is_none() {
+                return Ok(table);
+            }
+        }
+    }
+    meta.getattr(pyo3::intern!(py, "table"))
 }
 
 /// peewee's `is_model(o)`: a class that subclasses `Model`.

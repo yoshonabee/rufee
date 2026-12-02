@@ -293,30 +293,25 @@ pub fn expression<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult
     })
 }
 
-/// `ctx.as_new().parse(rhs)[0] == '()'`
+/// `Expression._is_rhs_empty(rhs, ctx)`:
 ///
-/// Fast path: a plain Python collection whose items are all non-Node values
-/// renders as one placeholder per item, so it is empty iff it has no items.
-/// That avoids rendering (and converting) every IN value twice.
+/// ```text
+/// if isinstance(rhs, multi_types): return not bool(rhs)
+/// elif isinstance(rhs, Value): return rhs.multi and not rhs.values
+/// else: return ctx.as_new().parse(rhs)[0] == '()'
+/// ```
+///
+/// Only the last case renders anything. A collection or a `Value` is decided
+/// without rendering (or converting) its items, so neither is read twice; a
+/// generator is always truthy, so it is not consumed here either.
 fn rhs_renders_empty<'py>(ctx: &Ctx<'py>, rhs: &Bound<'py, PyAny>) -> PyResult<bool> {
-    if isa(rhs, &ctx.c.generator)? {
-        // `not bool(rhs)`: a generator is always truthy, and counting its
-        // items here would consume them before the real render.
-        return Ok(false);
-    }
     if is_multi(ctx, rhs)? {
-        let mut n = 0usize;
-        let mut plain = true;
-        for item in rhs.try_iter()? {
-            n += 1;
-            if isa(&item?, &ctx.c.node)? {
-                plain = false;
-                break;
-            }
-        }
-        if plain {
-            return Ok(n == 0);
-        }
+        return Ok(!rhs.is_truthy()?);
+    }
+    if isa(rhs, &ctx.c.value)? {
+        let py = ctx.py;
+        return Ok(rhs.getattr(intern!(py, "multi"))?.is_truthy()?
+            && !rhs.getattr(intern!(py, "values"))?.is_truthy()?);
     }
     let mut probe = ctx.as_new()?;
     probe.sql(rhs)?;

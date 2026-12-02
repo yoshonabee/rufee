@@ -77,6 +77,16 @@ class Stats:
             for name, delta in deltas.items():
                 setattr(self, name, getattr(self, name) + delta)
 
+    def _add_rust(self, ns: int) -> None:
+        """``_add(rust=1, rust_ns=ns)``, for every query Rust renders.
+
+        Spelled out: the generic loop above costs about as much as rendering a
+        small query.
+        """
+        with self._lock:
+            self.rust += 1
+            self.rust_ns += ns
+
     def reset(self) -> None:
         with self._lock:
             for name in _COUNTERS:
@@ -670,7 +680,7 @@ class Context(_PeeweeContext):
             self._fallback(query, exc, rust_error=True)
             _log_renderer_error(query, exc)
             return self
-        stats._add(rust=1, rust_ns=rust_ns)
+        stats._add_rust(rust_ns)
         return self._emit(result)
 
     def _render_shadow(self, query):

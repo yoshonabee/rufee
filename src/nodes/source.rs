@@ -3,7 +3,7 @@
 use pyo3::intern;
 use pyo3::prelude::*;
 
-use crate::classes::{SCOPE_COLUMN, SCOPE_NORMAL, SCOPE_SOURCE, SCOPE_VALUES};
+use crate::classes::{meta_table, SCOPE_COLUMN, SCOPE_NORMAL, SCOPE_SOURCE, SCOPE_VALUES};
 use crate::ctx::{Converter, Ctx, Over};
 use crate::nodes::basic;
 
@@ -177,10 +177,10 @@ pub fn field<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> 
     if ctx.scope() == SCOPE_VALUES {
         return ctx.entity(&[&column_name]);
     }
-    let table = node
+    let meta = node
         .getattr(intern!(py, "model"))?
-        .getattr(intern!(py, "_meta"))?
-        .getattr(intern!(py, "table"))?;
+        .getattr(intern!(py, "_meta"))?;
+    let table = meta_table(&meta, ctx.c)?;
     ctx.with(Over::default().scope(SCOPE_COLUMN), |ctx| {
         ctx.sql(&table)?;
         ctx.literal(".");

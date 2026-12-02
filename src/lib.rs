@@ -15,6 +15,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 pub mod classes;
+pub mod convert;
 pub mod ctx;
 pub mod nodes;
 

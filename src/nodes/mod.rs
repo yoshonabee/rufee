@@ -10,7 +10,7 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::PyType;
 
-use crate::classes::{is_model, isa};
+use crate::classes::{is_model, isa, meta_table};
 use crate::ctx::{Converter, Ctx};
 
 pub mod basic;
@@ -234,9 +234,7 @@ pub fn render<'py>(ctx: &mut Ctx<'py>, obj: &Bound<'py, PyAny>) -> PyResult<()> 
         Kind::UnknownNode => Err(ctx.unsupported(&format!("node type {}", obj.get_type().name()?))),
         Kind::ModelClass => {
             // Context.sql(): a Model class renders as its table.
-            let table = obj
-                .getattr(intern!(py, "_meta"))?
-                .getattr(intern!(py, "table"))?;
+            let table = meta_table(&obj.getattr(intern!(py, "_meta"))?, ctx.c)?;
             ctx.sql(&table)
         }
         Kind::Context => {

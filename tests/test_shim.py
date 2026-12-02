@@ -403,7 +403,7 @@ def test_stats_snapshot(db, Item):
         "rust": 1, "fallback": 0, "errors": 0, "rejected": 0, "shadow": 0, "mismatch": 0,
         "mismatch_sql": 0, "mismatch_params": 0,
         "fallback_ns": 0, "shadow_rust_ns": 0, "shadow_peewee_ns": 0,
-        "inserts_materialized": 0, "defaults_replayed": 0,
+        "iterators_replayed": 0, "defaults_replayed": 0,
     }
 
 
@@ -600,7 +600,7 @@ def test_insert_many_with_iterator_rows_writes_every_row(db, Item, rows, mode):
     Item.insert_many(rows()).execute()
     assert sorted(i.name for i in Item.select()) == sorted(expected)
     assert rufee.stats.mismatch == 0
-    assert rufee.stats.inserts_materialized == (1 if mode == "shadow" else 0)
+    assert rufee.stats.iterators_replayed == (1 if mode == "shadow" else 0)
 
 
 @pytest.mark.parametrize("mode", ["rust", "shadow"])

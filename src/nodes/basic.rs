@@ -56,13 +56,17 @@ fn reborrow<'a, 'py>(c: &Converter<'a, 'py>) -> Converter<'a, 'py> {
     }
 }
 
-/// peewee's `multi_types = (list, tuple, frozenset, set, range)`.
+/// peewee's `multi_types = (list, tuple, frozenset, set, range, types.GeneratorType)`.
+///
+/// Other iterators (`map`, `zip`, `iter(...)`) are not multi: peewee passes
+/// them through as a single parameter.
 pub fn is_multi(ctx: &Ctx<'_>, v: &Bound<'_, PyAny>) -> PyResult<bool> {
     Ok(v.is_instance_of::<PyList>()
         || v.is_instance_of::<PyTuple>()
         || v.is_instance_of::<PySet>()
         || v.is_instance_of::<PyFrozenSet>()
-        || isa(v, &ctx.c.range)?)
+        || isa(v, &ctx.c.range)?
+        || isa(v, &ctx.c.generator)?)
 }
 
 /// Turn a Python `Value.converter` attribute into a `Converter` argument.
@@ -293,6 +297,11 @@ pub fn expression<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult
 /// renders as one placeholder per item, so it is empty iff it has no items.
 /// That avoids rendering (and converting) every IN value twice.
 fn rhs_renders_empty<'py>(ctx: &Ctx<'py>, rhs: &Bound<'py, PyAny>) -> PyResult<bool> {
+    if isa(rhs, &ctx.c.generator)? {
+        // `not bool(rhs)`: a generator is always truthy, and counting its
+        // items here would consume them before the real render.
+        return Ok(false);
+    }
     if is_multi(ctx, rhs)? {
         let mut n = 0usize;
         let mut plain = true;

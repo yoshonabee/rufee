@@ -84,9 +84,11 @@ rufee logs and counts, and how to read a mismatch.
   1. *Whole-query fallback*: any node type the Rust side does not support, and
      any Rust-side error, makes the whole query re-render through peewee's
      original `Context`. Incomplete coverage is slower, never wrong.
-  2. *Shadow mode*: render both ways, log any mismatch (SQL string or params,
-     never parameter values) with the application call site, and return
-     peewee's result. Meant for production traffic before switching over.
+  2. *Shadow mode*: render with peewee, then with Rust, log any mismatch (SQL
+     string or params, never parameter values) with the application call
+     site, and return peewee's result. Anything a render consumes (one-shot
+     iterators, callable defaults) is consumed by peewee as without rufee and
+     replayed to Rust. Meant for production traffic before switching over.
   3. *Version gate*: rufee reads peewee's private attributes (`_from_list`,
      `_where`, `_returning`, `Join._on`, ...). It targets peewee **4.5.x**;
      on any other version it degrades to a pure pass-through.
@@ -269,6 +271,12 @@ Ordered. Done items are kept for the record.
     `ArrayValue`) render in Rust.
 13. **Shadow-mode field report**: run a real application in `RUFEE_MODE=shadow`
     and collect mismatches before recommending `rust` mode.
+14. **Rust-mode fallback after consumed input**: Rust reads one-shot input
+    (a generator of `Case` branches, insert rows or fields) as it renders. If
+    it then declines a later node or raises, the fallback hands peewee the
+    same query with that input consumed, and peewee renders it empty (`CASE x
+    ELSE ? END`). Shadow mode is not affected (peewee renders first). Tracked
+    in `tests/known_gaps.py`.
 
 ## Development setup
 

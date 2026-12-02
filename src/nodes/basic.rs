@@ -16,7 +16,8 @@ pub fn value_of<'py>(
     unpack: bool,
 ) -> PyResult<()> {
     if unpack && is_multi(ctx, v)? {
-        let mut items: Vec<Bound<'py, PyAny>> = v.try_iter()?.collect::<PyResult<_>>()?;
+        // `Value.__init__`: `for item in self.value` (a generator is read here).
+        let mut items = ctx.iter_input(v)?;
         if items.is_empty() {
             ctx.literal("()");
             return Ok(());
@@ -119,8 +120,9 @@ pub fn sql<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
     ctx.literal(&s);
     let params = node.getattr(intern!(py, "params"))?;
     if params.is_truthy()? {
-        for p in params.try_iter()? {
-            ctx.value(&p?, Converter::NoConvert, false)?;
+        // `for param in self.params`
+        for p in ctx.iter_input(&params)? {
+            ctx.value(&p, Converter::NoConvert, false)?;
         }
     }
     Ok(())
@@ -327,7 +329,7 @@ pub fn node_list<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<
     let nodes = node.getattr(intern!(py, "nodes"))?;
     let glue: String = node.getattr(intern!(py, "glue"))?.extract()?;
     let parens = node.getattr(intern!(py, "parens"))?.is_truthy()?;
-    let items: Vec<Bound<'py, PyAny>> = nodes.try_iter()?.collect::<PyResult<_>>()?;
+    let items = ctx.seq_input(&nodes)?;
     render_list(ctx, &items, &glue, parens)
 }
 
@@ -357,13 +359,13 @@ pub fn render_list<'py>(
 
 /// `CommaNodeList(nodes)` from a Python iterable.
 pub fn comma_list<'py>(ctx: &mut Ctx<'py>, nodes: &Bound<'py, PyAny>) -> PyResult<()> {
-    let items: Vec<Bound<'py, PyAny>> = nodes.try_iter()?.collect::<PyResult<_>>()?;
+    let items = ctx.seq_input(nodes)?;
     render_list(ctx, &items, ", ", false)
 }
 
 /// `EnclosedNodeList(nodes)` from a Python iterable.
 pub fn enclosed_list<'py>(ctx: &mut Ctx<'py>, nodes: &Bound<'py, PyAny>) -> PyResult<()> {
-    let items: Vec<Bound<'py, PyAny>> = nodes.try_iter()?.collect::<PyResult<_>>()?;
+    let items = ctx.seq_input(nodes)?;
     enclosed_items(ctx, &items)
 }
 

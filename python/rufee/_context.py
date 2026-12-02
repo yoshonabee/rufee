@@ -64,7 +64,7 @@ class Stats:
     fallback_ns: int = 0      # peewee render time of the queries counted in `fallback`
     shadow_rust_ns: int = 0   # Rust render time of the queries counted in `shadow`
     shadow_peewee_ns: int = 0  # peewee render time of the same queries
-    iterators_replayed: int = 0  # one-shot iterators replayed to the Rust render in shadow
+    iterators_replayed: int = 0  # one-shot iterators replayed to a second render (see docs)
     defaults_replayed: int = 0   # callable default values replayed to the Rust render in shadow
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -174,6 +174,15 @@ def _replay(slot):
     # Items the first render consumed, then whatever it left in the source.
     yield from tuple(slot.buffer)
     yield from _record(slot)
+
+
+def _given_back(source, items):
+    def items_then_source():
+        yield from items
+        yield from source
+    if isinstance(source, types.GeneratorType):
+        return items_then_source()
+    return _IteratorProxy(items_then_source(), source)
 
 
 class _IteratorProxy:
@@ -390,6 +399,34 @@ class _OneShots:
             proxy = slot.replay()
             self.proxies[id(proxy)] = (proxy, slot.original)
         self._rebuild_tuples()
+
+    def give_back(self, consumed) -> int:
+        """Hand peewee the items a failed Rust render read from one-shot iterators.
+
+        ``consumed`` lists ``(iterator, items)`` in the order Rust read them.
+        Every place holding one of those iterators gets one shared stand-in
+        that yields the items Rust read, then whatever is left in the
+        iterator, so peewee's render reads the same items, in its own order,
+        as it would have without the Rust attempt. Returns how many iterators
+        were given back.
+        """
+        items = {}
+        for iterator, read in consumed:
+            entry = items.setdefault(id(iterator), [iterator, []])
+            entry[1].extend(read)
+        stand_ins = {}
+        for slot in self.slots:
+            entry = items.get(id(slot.original))
+            if entry is None:
+                continue
+            stand_in = stand_ins.get(id(slot.original))
+            if stand_in is None:
+                stand_in = _given_back(*entry)
+                stand_ins[id(slot.original)] = stand_in
+                self.proxies[id(stand_in)] = (stand_in, slot.original)
+            slot.container[slot.key] = stand_in
+        self._rebuild_tuples()
+        return len(stand_ins)
 
     def restore(self):
         for slot in self.slots:
@@ -731,6 +768,23 @@ class Context(_PeeweeContext):
         # Some of those never reach the caller: peewee's Insert swallows its own
         # "no rows to insert" error at execute time.
         _log_fallback(query, exc)
+        consumed = getattr(exc, _native.CONSUMED_ATTR, None)
+        if consumed:
+            # Rust read one-shot input before it gave up: peewee must still
+            # see it. Swapping edits the caller's nodes, hence the lock.
+            with _ONESHOT_LOCK:
+                oneshots = _OneShots(query)
+                given = oneshots.give_back(consumed)
+                first = len(self._values)
+                try:
+                    result = self._peewee_fallback(query, rust_error, given)
+                finally:
+                    oneshots.restore()
+                self._values[first:] = oneshots.unwrap(self._values[first:])
+                return result
+        return self._peewee_fallback(query, rust_error, 0)
+
+    def _peewee_fallback(self, query, rust_error, given):
         start = perf_counter_ns()
         try:
             result = super().sql(query)
@@ -740,6 +794,8 @@ class Context(_PeeweeContext):
         counts = {"fallback": 1, "fallback_ns": perf_counter_ns() - start}
         if rust_error:
             counts["errors"] = 1
+        if given:
+            counts["iterators_replayed"] = given
         stats._add(**counts)
         return result
 

@@ -62,7 +62,7 @@ Per process, cumulative since start (or since `rufee.stats.reset()`).
 | `fallback` | Rust declined or raised; peewee rendered the query | low, steady |
 | `errors` | of `fallback`, the ones where Rust raised instead of declining: a rufee bug | **0** |
 | `rejected` | peewee raised too (in `shadow` mode: peewee raised, Rust was not run): the query itself is invalid | whatever your code does |
-| `iterators_replayed` | shadow mode replayed to the Rust render a one-shot iterator that peewee's render consumed (see *One-shot input and defaults in shadow mode*) | whatever your code does |
+| `iterators_replayed` | a one-shot iterator read by one render was replayed to a second one: to the Rust render in shadow mode, or to peewee's fallback render after Rust read it and gave up (see *One-shot input and defaults in shadow mode*) | whatever your code does |
 | `defaults_replayed` | shadow mode gave the Rust render a callable default value recorded during peewee's render | whatever your code does |
 
 `errors` counts only Rust exceptions on queries peewee renders fine, the same

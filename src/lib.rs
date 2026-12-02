@@ -5,12 +5,14 @@
 //! understand raises [`Unsupported`], and the Python side falls back to
 //! peewee's own renderer.
 
+use std::cell::RefCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::rc::Rc;
 
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList};
 
 pub mod classes;
 pub mod ctx;
@@ -39,14 +41,15 @@ fn render<'py>(
     parentheses: bool,
     settings: &Bound<'py, PyDict>,
 ) -> PyResult<(String, Vec<Py<PyAny>>)> {
+    let consumed: ctx::Consumed = Rc::new(RefCell::new(Vec::new()));
     let result = catch_unwind(AssertUnwindSafe(
         || -> PyResult<(String, Vec<Py<PyAny>>)> {
-            let mut c = ctx::Ctx::new(py, scope, parentheses, settings)?;
+            let mut c = ctx::Ctx::new(py, scope, parentheses, settings, Rc::clone(&consumed))?;
             c.sql(query)?;
             Ok(c.finish())
         },
     ));
-    match result {
+    let result = match result {
         Ok(r) => r,
         Err(panic) => {
             let msg = panic
@@ -58,13 +61,38 @@ fn render<'py>(
                 "rust renderer panicked: {msg}"
             )))
         }
+    };
+    result.map_err(|err| attach_consumed(py, err, &consumed))
+}
+
+/// Attribute of a render error listing the one-shot iterators Rust read.
+///
+/// peewee's fallback render runs on the same query, so it would find those
+/// iterators consumed. The Python side replays these items to it.
+const CONSUMED_ATTR: &str = "_rufee_consumed";
+
+fn attach_consumed(py: Python<'_>, err: PyErr, consumed: &ctx::Consumed) -> PyErr {
+    let consumed = consumed.borrow();
+    if consumed.is_empty() {
+        return err;
     }
+    let pairs: Vec<(Py<PyAny>, Py<PyAny>)> = consumed
+        .iter()
+        .map(|(it, items)| (it.clone_ref(py), items.clone_ref(py)))
+        .collect();
+    // An exception that refuses attributes keeps its type and message; the
+    // fallback then sees the consumed iterators, as before this existed.
+    if let Ok(list) = PyList::new(py, pairs) {
+        let _ = err.value(py).setattr(CONSUMED_ATTR, list);
+    }
+    err
 }
 
 #[pymodule]
 fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("Unsupported", py.get_type::<Unsupported>())?;
     m.add_function(wrap_pyfunction!(render, m)?)?;
+    m.add("CONSUMED_ATTR", CONSUMED_ATTR)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

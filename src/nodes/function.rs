@@ -14,10 +14,13 @@ pub fn function<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<(
     let name: String = node.getattr(intern!(py, "name"))?.extract()?;
     ctx.literal(&name);
 
-    let args: Vec<Bound<'py, PyAny>> = node
-        .getattr(intern!(py, "arguments"))?
-        .try_iter()?
-        .collect::<PyResult<_>>()?;
+    // `len(self.arguments)`; `args[0]` when there is exactly one (the bare
+    // subquery check, which refuses a set); then `for arg in args`.
+    let arguments = node.getattr(intern!(py, "arguments"))?;
+    if arguments.len()? == 1 {
+        arguments.get_item(0)?;
+    }
+    let args = ctx.iter_input(&arguments)?;
     if args.is_empty() {
         ctx.literal("()");
     } else {
@@ -111,10 +114,8 @@ fn function_arg<'py>(ctx: &mut Ctx<'py>, arg: &Bound<'py, PyAny>) -> PyResult<()
 pub fn case<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
     let py = ctx.py;
     let predicate = node.getattr(intern!(py, "predicate"))?;
-    let tuples: Vec<Bound<'py, PyAny>> = node
-        .getattr(intern!(py, "expression_tuples"))?
-        .try_iter()?
-        .collect::<PyResult<_>>()?;
+    // `for expr, value in self.expression_tuples`
+    let tuples = ctx.iter_input(&node.getattr(intern!(py, "expression_tuples"))?)?;
     let default = node.getattr(intern!(py, "default"))?;
     ctx.with(Over::default().in_function(false), |ctx| {
         // NodeList(clauses) with glue ' ' and no parentheses.

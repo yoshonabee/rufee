@@ -138,6 +138,23 @@ def _on_conflict_case_generator(C):
                          update={C.cnt: peewee.Case(C.key, ((k, 9) for k in "a"), 0)}))
 
 
+def _two_case_generators_in_update(C):
+    # Two independent generators in one SET dict; the second Case falls back
+    # to the column itself, so unmatched rows keep their value.
+    return C.update({
+        C.cnt: peewee.Case(C.key, ((k, n) for k, n in {"a": 1, "b": 2}.items()), C.cnt),
+        C.status: peewee.Case(C.key, ((k, "done") for k in "a"), C.status),
+    }).where(C.key.in_(["a", "b"]))
+
+
+def _case_where_predicate_generator(C):
+    return C.select(C.key).where(peewee.Case(None, ((C.key == k, C.cnt >= 0) for k in "ab"), False))
+
+
+def _case_in_aggregate_generator(C):
+    return C.select(peewee.fn.SUM(peewee.Case(None, ((C.key == k, 1) for k in "abc"), 0)).alias("n"))
+
+
 ITERATOR_QUERIES = [
     _case_update_generator,
     _case_order_by_generator,
@@ -156,6 +173,9 @@ ITERATOR_QUERIES = [
     _insert_rows_map,
     _insert_fields_generator,
     _on_conflict_case_generator,
+    _two_case_generators_in_update,
+    _case_where_predicate_generator,
+    _case_in_aggregate_generator,
 ]
 
 

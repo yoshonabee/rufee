@@ -870,6 +870,22 @@ REPRESENTATIVE = {
         .join(_cte2, on=(User.id == _cte2.c.id))
         .with_cte(_cte, _cte2)
     ),
+    # Model.raw() at the top level and as a node inside another query's WHERE.
+    "raw_top_level": User.raw("SELECT * FROM users WHERE id > ? AND username = ?", 1, "a"),
+    "raw_or_in_where": User.select().where((User.id == 1) | User.raw("created < CURRENT_TIMESTAMP")),
+    "raw_param_where_arg": User.select().where(User.raw("username LIKE ?", "a%"), User.id > 0),
+    "raw_as_rhs": Tweet.select().where(Tweet.created < Tweet.raw("CURRENT_TIMESTAMP")),
+    # Case shapes the grammar does not generate: a predicate in WHERE, an
+    # explicit NULL ELSE, Case inside an aggregate, ORDER BY and UPDATE SET.
+    "case_where_predicate": Tweet.select().where(Case(None, [(Tweet.likes > 1, Tweet.id < 5)], Tweet.likes == 0)),
+    "case_else_value_none": Tweet.select(Case(Tweet.likes, [(0, Tweet.content)], Value(None)).alias("c")),
+    "case_sum": Tweet.select(fn.SUM(Case(None, [(Tweet.likes > 1, 1)], 0)).alias("n")),
+    "case_order_by_desc": Tweet.select().order_by(Case(None, [(Tweet.likes > 1, 1), (Tweet.likes > 5, 2)], 0).desc()),
+    "case_update_else_self": Tweet.update({Tweet.likes: Case(Tweet.id, [(1, 10), (2, 20)], Tweet.likes)})
+    .where(Tweet.id.in_([1, 2])),
+    "case_update_two_columns": Tweet.update(
+        {Tweet.likes: Case(Tweet.id, [(1, 10)], Tweet.likes), Tweet.content: Case(Tweet.id, [(1, "x")], Tweet.content)}
+    ),
 }
 
 

@@ -400,3 +400,38 @@ def test_compound_select_parentheses_unnested_flattens_same_op():
     # Same operator nested on the left is not wrapped again.
     assert sql.startswith("(SELECT ")
     assert not sql.startswith("((SELECT ")
+
+
+# --- a model bound to another database ---------------------------------------
+
+
+class SubContext(rufee.Context):
+    """An application-level subclass that only adds to __init__."""
+
+    def __init__(self, **options):
+        super().__init__(**options)
+
+
+@pytest.mark.parametrize("mode", ["rust", "shadow"])
+@pytest.mark.parametrize("how", ["bind_ctx", "bind"])
+def test_rendering_follows_the_database_a_model_is_bound_to(mode, how):
+    # The model's own database is sqlite; the query must still render with the
+    # quoting and placeholder of the database it is bound to at that moment.
+    other = peewee.MySQLDatabase(None)
+    other.context_class = SubContext
+
+    def build():
+        return User.select(User.id).where(User.id.in_(x for x in [1, 2]) & (User.username == "a"))
+
+    with User.bind_ctx(other, bind_refs=False, bind_backrefs=False):
+        expected = peewee.Context(**other.get_context_options()).sql(build()).query()
+        rufee.configure(mode=mode)
+        rufee.stats.reset()
+        if how == "bind_ctx":
+            got = build().sql()
+        else:
+            got = build().bind(other).sql()
+    assert got == expected
+    assert "`" in got[0] and "%s" in got[0]
+    assert rufee.stats.errors == 0 and rufee.stats.mismatch == 0
+    assert (rufee.stats.shadow if mode == "shadow" else rufee.stats.rust) == 1

@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.2.4
 
-Shadow mode renders with peewee first and replays one-shot input to Rust.
+Shadow mode renders with peewee first and replays one-shot input to Rust; in
+`rust` mode, a fallback gives peewee back the one-shot input Rust had read.
 **Upgrade before running shadow mode**: up to 0.2.3, shadow mode could break
 queries that hold a generator or other iterator. `rust` and `off` modes were
 not affected by that bug.
@@ -73,6 +74,9 @@ not affected by that bug.
   on sqlite and MySQL: 13,555 and 13,972 queries compared, 0 mismatches. On
   postgres, parameters wrapped in psycopg adapters without `__eq__` (`Json`,
   `Binary`) still compare unequal when identical.
+- New tests compare executed Model API calls (`get_or_create`, `save`,
+  `bulk_update`, model instances as values, `prefetch`, ...) and further render
+  shapes with plain peewee. No renderer change.
 
 ## 0.2.3
 

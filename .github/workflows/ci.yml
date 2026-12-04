@@ -41,12 +41,33 @@ jobs:
       - run: .venv/bin/python -m pytest -q
 
   peewee-suite:
-    # peewee's own test-suite through rufee.Context. safe must be green;
-    # strict reports the coverage pass rate.
+    # peewee's own test-suite through rufee.Context, one job per engine so the
+    # engines run in parallel and a failure names its engine. safe must be
+    # green; shadow (sqlite, mysql) must have no mismatch; strict reports the
+    # coverage pass rate.
+    name: peewee-suite (${{ matrix.engine }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: sqlite
+            label: sqlite
+            shadow: true
+          - engine: mysql
+            label: mysql
+            shadow: true
+          - engine: postgres
+            label: postgres / psycopg2
+            shadow: false
+          - engine: psycopg3
+            label: postgres / psycopg3
+            shadow: false
     services:
+      # An empty image skips the service, so each job starts only the
+      # database its engine needs.
       mysql:
-        image: mysql:8
+        image: ${{ matrix.engine == 'mysql' && 'mysql:8' || '' }}
         env:
           MYSQL_ROOT_PASSWORD: peewee
           MYSQL_DATABASE: peewee_test
@@ -55,7 +76,7 @@ jobs:
           --health-cmd "mysqladmin ping -uroot -ppeewee --silent"
           --health-interval 2s --health-timeout 2s --health-retries 30
       postgres:
-        image: postgres:17
+        image: ${{ (matrix.engine == 'postgres' || matrix.engine == 'psycopg3') && 'postgres:17' || '' }}
         env:
           POSTGRES_PASSWORD: peewee
           POSTGRES_DB: peewee_test
@@ -75,37 +96,48 @@ jobs:
       - run: uv pip install -p .venv/bin/python -e ".[dev]"
       - run: VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop --release
       - run: make peewee-src
-      - name: sqlite safe (must pass)
-        run: .venv/bin/python scripts/run_peewee_tests.py -e sqlite --safe
-      - name: mysql safe (must pass)
-        run: .venv/bin/python scripts/run_peewee_tests.py -e mysql --safe
-      - name: postgres / psycopg2 safe (must pass)
-        run: .venv/bin/python scripts/run_peewee_tests.py -e postgres --safe
-      - name: postgres / psycopg3 safe (must pass)
-        run: .venv/bin/python scripts/run_peewee_tests.py -e psycopg3 --safe
-      - name: sqlite shadow (must pass, no mismatch)
-        run: .venv/bin/python scripts/run_peewee_tests.py -e sqlite --shadow
-      - name: mysql shadow (must pass, no mismatch)
-        run: .venv/bin/python scripts/run_peewee_tests.py -e mysql --shadow
-      - name: sqlite strict (coverage report)
-        run: .venv/bin/python scripts/run_peewee_tests.py -e sqlite --strict --json strict-sqlite.json | tail -40
-      - name: mysql strict (coverage report)
-        run: .venv/bin/python scripts/run_peewee_tests.py -e mysql --strict --json strict-mysql.json | tail -40
-      - name: postgres / psycopg2 strict (coverage report)
-        run: .venv/bin/python scripts/run_peewee_tests.py -e postgres --strict --json strict-postgres.json | tail -40
-      - name: postgres / psycopg3 strict (coverage report)
-        run: .venv/bin/python scripts/run_peewee_tests.py -e psycopg3 --strict --json strict-psycopg3.json | tail -40
+      - name: ${{ matrix.label }} safe (must pass)
+        run: .venv/bin/python scripts/run_peewee_tests.py -e ${{ matrix.engine }} --safe
+      - name: ${{ matrix.label }} shadow (must pass, no mismatch)
+        if: matrix.shadow
+        run: .venv/bin/python scripts/run_peewee_tests.py -e ${{ matrix.engine }} --shadow
+      - name: ${{ matrix.label }} strict (coverage report)
+        # Runs even when safe or shadow failed, so the coverage report is
+        # still produced.
+        if: ${{ !cancelled() }}
+        run: .venv/bin/python scripts/run_peewee_tests.py -e ${{ matrix.engine }} --strict --json strict-${{ matrix.engine }}.json | tail -40
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: strict-report-${{ matrix.engine }}
+          path: strict-${{ matrix.engine }}.json
+          if-no-files-found: ignore
+
+  peewee-suite-summary:
+    needs: [peewee-suite]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: strict-report-*
+          merge-multiple: true
       - name: strict pass rate to job summary
         run: |
           python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
-          import json
+          import json, os
           print("| engine | strict pass rate | pass | unsupported | fail | error |")
           print("|---|---|---|---|---|---|")
           for e in ("sqlite", "mysql", "postgres", "psycopg3"):
-              d = json.load(open(f"strict-{e}.json")); c = d["counts"]
+              path = f"strict-{e}.json"
+              if not os.path.exists(path):
+                  print(f"| {e} | no report | | | | |")
+                  continue
+              d = json.load(open(path)); c = d["counts"]
               print(f"| {e} | {d['pass_rate']:.1%} | {c['pass']} | {c['unsupported']} | {c['fail']} | {c['error']} |")
           PY
       - uses: actions/upload-artifact@v7
         with:
           name: strict-reports
           path: strict-*.json
+          if-no-files-found: ignore

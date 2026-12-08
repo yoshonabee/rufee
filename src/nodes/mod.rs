@@ -4,13 +4,12 @@
 //! touching the others. Anything not matched raises `Unsupported`.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::PyType;
 
-use crate::classes::{is_model, isa, meta_table};
+use crate::classes::{is_model, isa, meta_table, PtrMap};
 use crate::ctx::{Converter, Ctx};
 
 pub mod basic;
@@ -84,18 +83,55 @@ enum Kind {
 thread_local! {
     // type pointer -> kind; the Py<PyType> keeps the type object alive so the
     // pointer can never be reused by a different class.
-    static KINDS: RefCell<HashMap<usize, (Kind, Py<PyType>)>> = RefCell::new(HashMap::new());
+    static KINDS: RefCell<PtrMap<(Kind, Traits, Py<PyType>)>> = RefCell::new(PtrMap::default());
 }
 
-fn kind_of<'py>(ctx: &Ctx<'py>, obj: &Bound<'py, PyAny>) -> PyResult<Kind> {
-    let tp = obj.get_type();
-    let key = tp.as_ptr() as usize;
-    if let Some(k) = KINDS.with(|m| m.borrow().get(&key).map(|(k, _)| *k)) {
+/// `isinstance` answers the renderer asks of a node again and again, decided
+/// with its `Kind` once per exact type. Only meaningful for a type that is a
+/// `Node` (any kind but `Plain`, `ModelClass` and `Context`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Traits {
+    pub wrapped_node: bool,
+    pub field: bool,
+    pub foreign_key_field: bool,
+}
+
+fn kind_of<'py>(ctx: &Ctx<'py>, obj: &Bound<'py, PyAny>) -> PyResult<(Kind, Traits)> {
+    let key = obj.get_type_ptr() as usize;
+    if let Some(k) = KINDS.with(|m| m.borrow().get(&key).map(|(k, t, _)| (*k, *t))) {
         return Ok(k);
     }
     let k = classify(ctx, obj)?;
-    KINDS.with(|m| m.borrow_mut().insert(key, (k, tp.unbind())));
-    Ok(k)
+    let c = ctx.c;
+    let traits = Traits {
+        wrapped_node: isa(obj, &c.wrapped_node)?,
+        field: isa(obj, &c.field)?,
+        foreign_key_field: isa(obj, &c.foreign_key_field)?,
+    };
+    KINDS.with(|m| {
+        m.borrow_mut()
+            .insert(key, (k, traits, obj.get_type().unbind()))
+    });
+    Ok((k, traits))
+}
+
+/// `(isinstance(obj, WrappedNode), isinstance(obj, Field),
+/// isinstance(obj, ForeignKeyField))`. A `Node` is answered from the cache of
+/// its type, like its dispatch; anything else is asked.
+pub fn node_traits<'py>(ctx: &Ctx<'py>, obj: &Bound<'py, PyAny>) -> PyResult<Traits> {
+    if crate::classes::is_plain_scalar(obj) {
+        return Ok(Traits::default());
+    }
+    let (kind, traits) = kind_of(ctx, obj)?;
+    if !matches!(kind, Kind::Plain | Kind::ModelClass | Kind::Context) {
+        return Ok(traits);
+    }
+    let c = ctx.c;
+    Ok(Traits {
+        wrapped_node: isa(obj, &c.wrapped_node)?,
+        field: isa(obj, &c.field)?,
+        foreign_key_field: isa(obj, &c.foreign_key_field)?,
+    })
 }
 
 /// The `isinstance` chain, run once per type. Subclasses precede their bases.
@@ -178,7 +214,11 @@ fn classify<'py>(ctx: &Ctx<'py>, obj: &Bound<'py, PyAny>) -> PyResult<Kind> {
 
 pub fn render<'py>(ctx: &mut Ctx<'py>, obj: &Bound<'py, PyAny>) -> PyResult<()> {
     let py = ctx.py;
-    match kind_of(ctx, obj)? {
+    // Most plain values are of a handful of builtin types: no cache lookup.
+    if crate::classes::is_plain_scalar(obj) {
+        return basic::value_of(ctx, obj, Converter::Default, true);
+    }
+    match kind_of(ctx, obj)?.0 {
         Kind::FieldAlias => source::field_alias(ctx, obj),
         Kind::CompositeKey => source::composite_key(ctx, obj),
         Kind::Field => source::field(ctx, obj),

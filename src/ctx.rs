@@ -6,13 +6,13 @@
 
 use pyo3::intern;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator, PyList, PyString, PyTuple};
 
-use crate::classes::{classes, isa, Classes, SCOPE_COLUMN, SCOPE_NORMAL};
+use crate::classes::{classes, is_plain_scalar, isa, Classes, PtrMap, SCOPE_COLUMN, SCOPE_NORMAL};
+use crate::convert;
 use crate::nodes;
 use crate::Unsupported;
 
@@ -41,7 +41,7 @@ pub struct Dialect {
 /// `with ctx(...)`. Cloned on every scope change, so it is kept tiny.
 #[derive(Clone, Default)]
 pub struct Flags {
-    pub converter: Option<Py<PyAny>>, // None ⇔ falsy (None / False)
+    pub converter: Conv,
     pub in_expr: bool,
     pub in_function: bool,
     /// peewee 4: set by `Function` for a lone sub-select argument of a
@@ -54,6 +54,36 @@ pub struct Flags {
     pub subquery: bool,
     pub is_fk_expr: bool,
     pub value_literals: bool,
+}
+
+/// `State.converter`: what `ctx.value()` applies to a value that comes with no
+/// converter of its own.
+#[derive(Clone, Default)]
+pub enum Conv {
+    /// `None` or `False`: the value is used as it is.
+    #[default]
+    None,
+    Callable(Py<PyAny>),
+    /// `field.db_value` of a field whose class uses one of peewee's own
+    /// `db_value` functions (see `convert::stock_db_value`). The bound method
+    /// is only built when a value needs the call; `plan` is worked out for
+    /// the first value converted and answers the values peewee would return
+    /// unchanged.
+    Field {
+        field: Py<PyAny>,
+        plan: Option<convert::Plan>,
+    },
+}
+
+impl Conv {
+    /// The converter as the Python callable peewee holds, `None` when unset.
+    pub fn callable<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        match self {
+            Conv::None => Ok(None),
+            Conv::Callable(f) => Ok(Some(f.bind(py).clone())),
+            Conv::Field { field, .. } => Ok(Some(field.bind(py).getattr(intern!(py, "db_value"))?)),
+        }
+    }
 }
 
 // Keys are interned: `get_item(&str)` would build a new Python string per
@@ -136,7 +166,10 @@ impl Dialect {
 impl Flags {
     pub fn from_dict(d: &Bound<'_, PyDict>) -> PyResult<Self> {
         Ok(Flags {
-            converter: opt_obj(d, intern!(d.py(), "converter"))?,
+            converter: match opt_obj(d, intern!(d.py(), "converter"))? {
+                Some(f) => Conv::Callable(f),
+                None => Conv::None,
+            },
             in_expr: opt_bool(d, intern!(d.py(), "in_expr"))?,
             in_function: opt_bool(d, intern!(d.py(), "in_function"))?,
             bare_subquery: opt_bool(d, intern!(d.py(), "bare_subquery"))?,
@@ -169,7 +202,7 @@ pub enum Converter<'a, 'py> {
 pub struct Over {
     pub scope: Option<u8>,
     pub parentheses: Option<bool>,
-    pub converter: Option<Option<Py<PyAny>>>,
+    pub converter: Option<Conv>,
     pub in_expr: Option<bool>,
     pub in_function: Option<bool>,
     pub bare_subquery: Option<bool>,
@@ -188,7 +221,7 @@ impl Over {
         self.parentheses = Some(p);
         self
     }
-    pub fn converter(mut self, c: Option<Py<PyAny>>) -> Self {
+    pub fn converter(mut self, c: Conv) -> Self {
         self.converter = Some(c);
         self
     }
@@ -230,8 +263,9 @@ pub struct AliasManager {
     /// Identity fast path per level: object address -> alias. Sources are
     /// looked up many times per query (every column reference) and each dict
     /// lookup costs a Python-level `__hash__` call; the same object always maps
-    /// to the same alias within a level.
-    by_id: Vec<HashMap<usize, String>>,
+    /// to the same alias within a level. The dict of the level holds every
+    /// object entered here, so an address cannot be reused while it is listed.
+    by_id: Vec<PtrMap<String>>,
     current: usize, // 1-based like peewee's `_current_index`
     counter: usize,
 }
@@ -240,7 +274,7 @@ impl AliasManager {
     fn new(py: Python<'_>) -> Self {
         AliasManager {
             mapping: vec![PyDict::new(py).unbind()],
-            by_id: vec![HashMap::new()],
+            by_id: vec![PtrMap::default()],
             current: 1,
             counter: 0,
         }
@@ -251,37 +285,53 @@ impl AliasManager {
     }
 
     /// `alias_manager.add(source)` / `alias_manager[source]`.
-    pub fn get(&mut self, source: &Bound<'_, PyAny>) -> PyResult<String> {
+    pub fn get(&mut self, source: &Bound<'_, PyAny>) -> PyResult<&str> {
         let key = source.as_ptr() as usize;
-        if let Some(a) = self.by_id[self.current - 1].get(&key) {
-            return Ok(a.clone());
+        let level = self.current - 1;
+        if !self.by_id[level].contains_key(&key) {
+            let m = self.map(source.py());
+            // An empty level holds no equal source: `set_item` below hashes
+            // the source (and raises for an unhashable one) as the lookup would.
+            let found = if m.is_empty() {
+                None
+            } else {
+                m.get_item(source)?
+            };
+            let alias = match found {
+                Some(a) => a.extract::<String>()?,
+                None => {
+                    self.counter += 1;
+                    let alias = format!("t{}", self.counter);
+                    m.set_item(source, &alias)?;
+                    alias
+                }
+            };
+            self.by_id[level].insert(key, alias);
         }
-        let m = self.map(source.py());
-        let alias = match m.get_item(source)? {
-            Some(a) => a.extract::<String>()?,
-            None => {
-                self.counter += 1;
-                let alias = format!("t{}", self.counter);
-                m.set_item(source, &alias)?;
-                alias
-            }
-        };
-        self.by_id[self.current - 1].insert(key, alias.clone());
-        Ok(alias)
+        Ok(&self.by_id[level][&key])
     }
 
     /// `alias_manager[source] = alias`.
     pub fn set(&mut self, source: &Bound<'_, PyAny>, alias: &str) -> PyResult<()> {
+        let key = source.as_ptr() as usize;
+        let level = self.current - 1;
+        // The same object already carries this alias at this level: storing
+        // it again changes nothing.
+        if self.by_id[level].get(&key).is_some_and(|a| a == alias) {
+            return Ok(());
+        }
         let m = self.map(source.py());
         // If an *equal* (not identical) source already had a different alias,
         // other objects' identity entries could now be stale; drop them.
-        if let Some(prev) = m.get_item(source)? {
-            if prev.extract::<String>()? != alias {
-                self.by_id[self.current - 1].clear();
+        if !m.is_empty() {
+            if let Some(prev) = m.get_item(source)? {
+                if prev.extract::<&str>()? != alias {
+                    self.by_id[level].clear();
+                }
             }
         }
         m.set_item(source, alias)?;
-        self.by_id[self.current - 1].insert(source.as_ptr() as usize, alias.to_string());
+        self.by_id[level].insert(key, alias.to_string());
         Ok(())
     }
 
@@ -289,7 +339,7 @@ impl AliasManager {
         self.current += 1;
         if self.current > self.mapping.len() {
             self.mapping.push(PyDict::new(py).unbind());
-            self.by_id.push(HashMap::new());
+            self.by_id.push(PtrMap::default());
         }
         // A reused level is empty: peewee 4's pop() clears it.
     }
@@ -310,10 +360,7 @@ impl AliasManager {
     }
 
     /// `dict(alias_manager.mapping)`: a copy of the current level.
-    pub fn snapshot<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> PyResult<(Bound<'py, PyDict>, HashMap<usize, String>)> {
+    pub fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyDict>, PtrMap<String>)> {
         Ok((self.map(py).copy()?, self.by_id[self.current - 1].clone()))
     }
 
@@ -321,7 +368,7 @@ impl AliasManager {
     pub fn seed(
         &mut self,
         py: Python<'_>,
-        snap: &(Bound<'_, PyDict>, HashMap<usize, String>),
+        snap: &(Bound<'_, PyDict>, PtrMap<String>),
     ) -> PyResult<()> {
         self.map(py).update(snap.0.as_mapping())?;
         let ids = &mut self.by_id[self.current - 1];
@@ -400,6 +447,12 @@ impl<'py> Ctx<'py> {
     /// iterable. A one-shot iterator is read whole and recorded in
     /// `consumed`, so a failed render can give its items back to peewee.
     pub fn iter_input(&self, obj: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+        if let Ok(list) = obj.cast_exact::<PyList>() {
+            return Ok(list.iter().collect());
+        }
+        if let Ok(tuple) = obj.cast_exact::<PyTuple>() {
+            return Ok(tuple.iter().collect());
+        }
         if !obj.is_instance_of::<PyIterator>() {
             return obj.try_iter()?.collect();
         }
@@ -531,19 +584,41 @@ impl<'py> Ctx<'py> {
     /// (`p.replace(q, quote_chars)`), then wraps the part in them.
     #[inline]
     pub fn quoted_part(&mut self, part: &str) {
-        let (open, close) = self.dialect.quote;
-        self.sql.push(open);
-        if part.contains(open) {
-            let mut both = String::with_capacity(open.len_utf8() + close.len_utf8());
-            both.push(open);
-            both.push(close);
-            let mut buf = [0u8; 4];
-            self.sql
-                .push_str(&part.replace(&*open.encode_utf8(&mut buf), &both));
+        push_quoted(&mut self.sql, self.dialect.quote, part);
+    }
+
+    /// `ctx.sql(Entity(ctx.alias_manager[source]))`.
+    pub fn alias_entity(&mut self, source: &Bound<'py, PyAny>) -> PyResult<()> {
+        let alias = self.aliases.get(source)?;
+        push_quoted(&mut self.sql, self.dialect.quote, alias);
+        Ok(())
+    }
+
+    /// `ctx.sql(Entity(*path))` for a `_path` attribute: a tuple of strings
+    /// (any iterable of them is accepted), empty parts dropped.
+    pub fn entity_path(&mut self, path: &Bound<'py, PyAny>) -> PyResult<()> {
+        let mut first = true;
+        let mut part = |ctx: &mut Self, p: &Bound<'py, PyAny>| -> PyResult<()> {
+            let p: &str = p.extract()?;
+            if !p.is_empty() {
+                if !first {
+                    ctx.sql.push('.');
+                }
+                first = false;
+                ctx.quoted_part(p);
+            }
+            Ok(())
+        };
+        if let Ok(tuple) = path.cast_exact::<PyTuple>() {
+            for p in tuple.iter() {
+                part(self, &p)?;
+            }
         } else {
-            self.sql.push_str(part);
+            for p in path.try_iter()? {
+                part(self, &p?)?;
+            }
         }
-        self.sql.push(close);
+        Ok(())
     }
 
     /// Write the parameter placeholder (`ctx.state.param or '?'`).
@@ -563,22 +638,38 @@ impl<'py> Ctx<'py> {
         add_param: bool,
     ) -> PyResult<()> {
         let py = self.py;
+        let c = self.c;
         let converted: Bound<'py, PyAny> = match converter {
             Converter::Fn(f) => f.call1((value,))?,
-            Converter::Default => match &self.state.flags.converter {
-                Some(f) => f.bind(py).call1((value,))?,
-                None => value.clone(),
+            Converter::Default => match &mut self.state.flags.converter {
+                Conv::None => value.clone(),
+                Conv::Callable(f) => f.bind(py).call1((value,))?,
+                Conv::Field { field, plan } => {
+                    let field = field.bind(py);
+                    let plan = match plan {
+                        Some(p) => *p,
+                        None => *plan.insert(convert::plan(field, c)?),
+                    };
+                    match convert::apply(plan, value, c) {
+                        Some(same) => same,
+                        None => field.call_method1(intern!(py, "db_value"), (value,))?,
+                    }
+                }
             },
             Converter::NoConvert => value.clone(),
         };
-        let c = self.c;
-        if isa(&converted, &c.node)? {
-            return self.with(Over::default().converter(None), |ctx| ctx.sql(&converted));
-        }
-        if crate::classes::is_model(&converted, c)? {
-            return self.with(Over::default().scope(SCOPE_COLUMN), |ctx| {
-                ctx.sql(&converted)
-            });
+        // A plain scalar is neither a Node nor a Model class.
+        if !is_plain_scalar(&converted) {
+            if isa(&converted, &c.node)? {
+                return self.with(Over::default().converter(Conv::None), |ctx| {
+                    ctx.sql(&converted)
+                });
+            }
+            if crate::classes::is_model(&converted, c)? {
+                return self.with(Over::default().scope(SCOPE_COLUMN), |ctx| {
+                    ctx.sql(&converted)
+                });
+            }
         }
         if self.state.flags.value_literals {
             let lit = query_val_transform(&converted, c)?;
@@ -615,8 +706,8 @@ impl<'py> Ctx<'py> {
         // options plus the current per-scope flags.
         let kwargs = self.dialect.raw.bind(py).copy()?;
         let fl = &self.state.flags;
-        match &fl.converter {
-            Some(c) => kwargs.set_item("converter", c.bind(py))?,
+        match fl.converter.callable(py)? {
+            Some(c) => kwargs.set_item("converter", c)?,
             None => kwargs.set_item("converter", py.None())?,
         }
         kwargs.set_item("in_expr", fl.in_expr)?;
@@ -641,6 +732,22 @@ impl<'py> Ctx<'py> {
     pub fn finish(self) -> (String, Vec<Py<PyAny>>) {
         (self.sql, self.values)
     }
+}
+
+/// One quoted `Entity` path part, written to `sql`.
+#[inline]
+fn push_quoted(sql: &mut String, (open, close): (char, char), part: &str) {
+    sql.push(open);
+    if part.contains(open) {
+        let mut both = String::with_capacity(open.len_utf8() + close.len_utf8());
+        both.push(open);
+        both.push(close);
+        let mut buf = [0u8; 4];
+        sql.push_str(&part.replace(&*open.encode_utf8(&mut buf), &both));
+    } else {
+        sql.push_str(part);
+    }
+    sql.push(close);
 }
 
 /// peewee's `_query_val_transform` (used when `value_literals` is set).

@@ -2,7 +2,7 @@
 
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::PyType;
+use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyString, PyType};
 
 macro_rules! classes {
     ($($field:ident = $module:literal :: $name:literal $(. $attr:literal)*),* $(,)?) => {
@@ -106,6 +106,56 @@ pub fn classes(py: Python<'_>) -> PyResult<&'static Classes> {
 pub fn isa(obj: &Bound<'_, PyAny>, cls: &Py<PyAny>) -> PyResult<bool> {
     obj.is_instance(cls.bind(obj.py()))
 }
+
+/// `None`, or a value whose type is exactly `str`, `int`, `float`, `bool` or
+/// `bytes`: most of the values a query holds. Such a value is not an instance
+/// of any peewee class, is not a class, and is not one of `multi_types`, so
+/// those checks are answered by comparing its type pointer, with no call into
+/// `isinstance` (a negative `isinstance` also reads `__class__`).
+#[inline]
+pub fn is_plain_scalar(obj: &Bound<'_, PyAny>) -> bool {
+    obj.is_exact_instance_of::<PyString>()
+        || obj.is_exact_instance_of::<PyInt>()
+        || obj.is_none()
+        || obj.is_exact_instance_of::<PyBool>()
+        || obj.is_exact_instance_of::<PyFloat>()
+        || obj.is_exact_instance_of::<PyBytes>()
+}
+
+/// `isinstance(obj, Node)`.
+#[inline]
+pub fn is_node(obj: &Bound<'_, PyAny>, c: &Classes) -> PyResult<bool> {
+    if is_plain_scalar(obj) {
+        return Ok(false);
+    }
+    isa(obj, &c.node)
+}
+
+/// Hashes an object address for the identity-keyed caches. Addresses are
+/// already well spread; one multiplication mixes the low bits enough.
+#[derive(Default, Clone, Copy)]
+pub struct PtrHasher(u64);
+
+impl std::hash::Hasher for PtrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        let h = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = h ^ (h >> 32);
+    }
+}
+
+/// A map keyed by object address.
+pub type PtrMap<V> = std::collections::HashMap<usize, V, std::hash::BuildHasherDefault<PtrHasher>>;
 
 /// `isinstance(obj, collections.abc.Mapping)`. `dict` is registered with the
 /// ABC, so a dict (or a subclass) is answered without its `__instancecheck__`.

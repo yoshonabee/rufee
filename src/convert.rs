@@ -41,19 +41,30 @@ pub enum Adapt {
     Other,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Plan {
     /// Call `field.db_value` in Python.
     Python,
     /// `Field.db_value`: `value if value is None else self.adapt(value)`.
     Base(Adapt),
     /// `ForeignKeyField.db_value`: unwrap a related model instance, then
-    /// `self.rel_field.db_value(value)`, planned in turn.
-    ForeignKey(Box<Plan>),
+    /// `self.rel_field.db_value(value)`. The chain of `rel_field`s is followed
+    /// when the plan is made; this is the `adapt` of the field it ends at.
+    ForeignKey(Adapt),
 }
 
 /// How deep a chain of foreign keys to foreign keys is followed.
 const MAX_DEPTH: usize = 4;
+
+/// Whether `type(field).db_value` is one of peewee's own two functions,
+/// `Field.db_value` or `ForeignKeyField.db_value`. Reading `field.db_value`
+/// then only builds a bound method (or returns an instance attribute), which
+/// has no effect of its own, so it can wait until a value needs it.
+pub fn stock_db_value(field: &Bound<'_, PyAny>, c: &Classes) -> PyResult<bool> {
+    let py = field.py();
+    let db_value = field.get_type().getattr(intern!(py, "db_value"))?;
+    Ok(db_value.is(c.field_db_value.bind(py)) || db_value.is(c.foreign_key_db_value.bind(py)))
+}
 
 /// The plan for `field.db_value`.
 pub fn plan(field: &Bound<'_, PyAny>, c: &Classes) -> PyResult<Plan> {
@@ -88,11 +99,10 @@ fn plan_at(field: &Bound<'_, PyAny>, c: &Classes, depth: usize) -> PyResult<Plan
     }
     if db_value.is(c.foreign_key_db_value.bind(py)) {
         let rel_field = field.getattr(intern!(py, "rel_field"))?;
-        return Ok(Plan::ForeignKey(Box::new(plan_at(
-            &rel_field,
-            c,
-            depth + 1,
-        )?)));
+        return Ok(match plan_at(&rel_field, c, depth + 1)? {
+            Plan::Base(adapt) | Plan::ForeignKey(adapt) => Plan::ForeignKey(adapt),
+            Plan::Python => Plan::Python,
+        });
     }
     Ok(Plan::Python)
 }
@@ -111,39 +121,35 @@ fn overridden_on_instance(field: &Bound<'_, PyAny>) -> PyResult<bool> {
 
 /// `field.db_value(value)` when the plan answers it without Python, else
 /// `None` and the caller makes the call.
-pub fn apply<'py>(
-    plan: &Plan,
-    value: &Bound<'py, PyAny>,
-    c: &Classes,
-) -> Option<Bound<'py, PyAny>> {
-    match plan {
-        Plan::Python => None,
-        Plan::Base(adapt) => {
-            if value.is_none() {
-                return Some(value.clone());
+#[inline]
+pub fn apply<'py>(plan: Plan, value: &Bound<'py, PyAny>, c: &Classes) -> Option<Bound<'py, PyAny>> {
+    let adapt = match plan {
+        Plan::Python => return None,
+        Plan::Base(adapt) => adapt,
+        // `isinstance(value, self.rel_model)` is false for a value of a
+        // builtin type, at every field of the chain, so the value reaches the
+        // last `rel_field.db_value` unchanged.
+        Plan::ForeignKey(adapt) => {
+            if !is_builtin_scalar(value, c) {
+                return None;
             }
-            let same = match adapt {
-                Adapt::Identity => true,
-                Adapt::Str => value.is_exact_instance_of::<PyString>(),
-                // `is_exact_instance_of::<PyInt>` excludes `bool`: `int(True)` is 1.
-                Adapt::Int => value.is_exact_instance_of::<PyInt>(),
-                Adapt::Float => value.is_exact_instance_of::<PyFloat>(),
-                Adapt::Bool => value.is_exact_instance_of::<PyBool>(),
-                Adapt::DateTime => value.get_type().is(c.datetime.bind(value.py())),
-                Adapt::Other => false,
-            };
-            same.then(|| value.clone())
+            adapt
         }
-        Plan::ForeignKey(inner) => {
-            // `isinstance(value, self.rel_model)` is false for a value of a
-            // builtin type, so it goes to `rel_field.db_value` unchanged.
-            if is_builtin_scalar(value, c) {
-                apply(inner, value, c)
-            } else {
-                None
-            }
-        }
+    };
+    if value.is_none() {
+        return Some(value.clone());
     }
+    let same = match adapt {
+        Adapt::Identity => true,
+        Adapt::Str => value.is_exact_instance_of::<PyString>(),
+        // `is_exact_instance_of::<PyInt>` excludes `bool`: `int(True)` is 1.
+        Adapt::Int => value.is_exact_instance_of::<PyInt>(),
+        Adapt::Float => value.is_exact_instance_of::<PyFloat>(),
+        Adapt::Bool => value.is_exact_instance_of::<PyBool>(),
+        Adapt::DateTime => value.get_type().is(c.datetime.bind(value.py())),
+        Adapt::Other => false,
+    };
+    same.then(|| value.clone())
 }
 
 fn is_builtin_scalar(value: &Bound<'_, PyAny>, c: &Classes) -> bool {

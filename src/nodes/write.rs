@@ -16,7 +16,9 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySet, PyString, PyTuple};
 
-use crate::classes::{is_mapping, isa, meta_table, SCOPE_NORMAL, SCOPE_SOURCE, SCOPE_VALUES};
+use crate::classes::{
+    is_mapping, is_node, is_plain_scalar, isa, meta_table, SCOPE_NORMAL, SCOPE_SOURCE, SCOPE_VALUES,
+};
 use crate::convert;
 use crate::ctx::{Converter, Ctx, Over};
 use crate::nodes::{basic, query};
@@ -39,8 +41,8 @@ fn write_query_prelude<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyR
     } else {
         node.getattr(intern!(py, "table"))?
     };
-    let name: String = table.getattr(intern!(py, "__name__"))?.extract()?;
-    ctx.aliases.set(&table, &name)
+    let name = table.getattr(intern!(py, "__name__"))?;
+    ctx.aliases.set(&table, name.extract::<&str>()?)
 }
 
 /// `_WriteQuery.apply_returning`.
@@ -235,7 +237,7 @@ fn update_value<'py>(
 ) -> PyResult<()> {
     let py = ctx.py;
     let c = ctx.c;
-    if !isa(v, &c.node)? {
+    if !is_node(v, c)? {
         if isa(k, &c.field)? {
             let db_value = k.getattr(intern!(py, "db_value"))?;
             return ctx.value(v, Converter::Fn(&db_value), true);
@@ -438,44 +440,81 @@ struct ColumnConverter<'py> {
 }
 
 /// A lookup key of an insert row (`column`, `column.name`,
-/// `column.column_name`), with the hash of a key that is not a `str`.
+/// `column.column_name`).
 struct Lookup<'py> {
     key: Bound<'py, PyAny>,
     /// A `str` key is always looked up: that is cheap.
     is_str: bool,
-    /// `hash(key)` for any other key (a `Field`, whose `__hash__` runs in
-    /// Python), computed at most once per render and only for rows that can
-    /// use it; `None` when the hash raised, so the key is looked up as usual
-    /// and the error surfaces where peewee raises it.
-    hash: std::cell::OnceCell<Option<isize>>,
 }
 
-impl Lookup<'_> {
-    /// The hash to test against an all-`str` dict's key hashes, or `None`
-    /// when the key must be looked up regardless.
-    fn skip_hash(&self) -> Option<isize> {
-        if self.is_str {
-            return None;
-        }
-        *self.hash.get_or_init(|| self.key.hash().ok())
-    }
-}
-
-/// The hashes of an exact dict's keys when every key is an exact `str`.
+/// Decides, per insert row, whether the lookups by a key that is not a `str`
+/// (a `Field`, whose `__hash__` runs in Python) can be skipped.
 ///
 /// A dict lookup only compares keys whose hash equals the hash of the key
-/// looked up, so a `Field` whose hash is not among these cannot be found and
-/// its lookup (one Python `__hash__` call per cell) can be skipped. When the
-/// hashes do collide, or a key is anything but a `str`, the lookup is made.
-fn str_key_hashes(d: &Bound<'_, PyDict>) -> PyResult<Option<Vec<isize>>> {
-    let mut hashes = Vec::with_capacity(d.len());
-    for (k, _) in d.iter() {
-        if !k.is_exact_instance_of::<PyString>() {
-            return Ok(None);
+/// looked up. So when a row is an exact dict whose keys are all exact `str`,
+/// and none of them has the hash of a field, no field can be found in it and
+/// those lookups (one `__hash__` call per cell) are misses without being
+/// made. When a hash does collide, or a key is anything but a `str`, or a
+/// field cannot be hashed, every lookup of the row is made as usual, so the
+/// result and any error are peewee's.
+struct FieldKeySkip<'py> {
+    /// `hash(key)` of every lookup key that is not a `str`, computed once,
+    /// for the first row that can use it; `None` when one of them raised.
+    field_hashes: Option<Option<Vec<isize>>>,
+    /// The keys of the last row that passed, in dict order. Rows of a bulk
+    /// insert usually share their key objects (interned names), and then a
+    /// row passes by comparing pointers. Holding the keys keeps their
+    /// addresses from being reused.
+    passed: Vec<Bound<'py, PyAny>>,
+}
+
+impl<'py> FieldKeySkip<'py> {
+    fn new() -> Self {
+        FieldKeySkip {
+            field_hashes: None,
+            passed: Vec::new(),
         }
-        hashes.push(k.hash()?);
     }
-    Ok(Some(hashes))
+
+    /// Whether no non-`str` lookup key can be in `row`.
+    fn applies(
+        &mut self,
+        row: &Bound<'py, PyDict>,
+        lookups: &[Vec<Lookup<'py>>],
+    ) -> PyResult<bool> {
+        let mut same = row.len() == self.passed.len();
+        if same {
+            for ((k, _), seen) in row.iter().zip(&self.passed) {
+                if !k.is(seen) {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
+                return Ok(true);
+            }
+        }
+        let field_hashes = self.field_hashes.get_or_insert_with(|| {
+            lookups
+                .iter()
+                .flatten()
+                .filter(|l| !l.is_str)
+                .map(|l| l.key.hash().ok())
+                .collect()
+        });
+        let Some(field_hashes) = field_hashes else {
+            return Ok(false);
+        };
+        let mut keys = Vec::with_capacity(row.len());
+        for (k, _) in row.iter() {
+            if !k.is_exact_instance_of::<PyString>() || field_hashes.contains(&k.hash()?) {
+                return Ok(false);
+            }
+            keys.push(k);
+        }
+        self.passed = keys;
+        Ok(true)
+    }
 }
 
 /// `Insert._generate_insert(insert, ctx)`. `rows` is `iter(insert)`.
@@ -565,7 +604,6 @@ fn generate_insert<'py>(
         Lookup {
             is_str: key.is_instance_of::<PyString>(),
             key,
-            hash: std::cell::OnceCell::new(),
         }
     };
     for column in &cols {
@@ -593,6 +631,7 @@ fn generate_insert<'py>(
     ctx.literal(" VALUES ");
 
     let mut all_values: Vec<Vec<Cell<'py>>> = Vec::new();
+    let mut field_key_skip = FieldKeySkip::new();
     loop {
         let row = match first_row.take() {
             Some(r) => r,
@@ -607,9 +646,9 @@ fn generate_insert<'py>(
         } else {
             None
         };
-        let key_hashes = match exact_dict {
-            Some(d) => str_key_hashes(d)?,
-            None => None,
+        let skip_field_keys = match exact_dict {
+            Some(d) => field_key_skip.applies(d, &lookups)?,
+            None => false,
         };
         let mut values = Vec::with_capacity(cols.len());
         for (i, column) in cols.iter().enumerate() {
@@ -620,12 +659,8 @@ fn generate_insert<'py>(
                 // KeyError. Same semantics as row[lookup] for an exact dict
                 // (no __missing__), a fraction of the cost.
                 for lookup in &lookups[i] {
-                    if let Some(keys) = &key_hashes {
-                        if let Some(h) = lookup.skip_hash() {
-                            if !keys.contains(&h) {
-                                continue; // no key shares its hash: a miss
-                            }
-                        }
+                    if skip_field_keys && !lookup.is_str {
+                        continue; // no key shares its hash: a miss
                     }
                     if let Some(v) = d.get_item(&lookup.key)? {
                         val = Some(v);
@@ -676,7 +711,7 @@ fn generate_insert<'py>(
                 }
             };
 
-            if !isa(&val, &c.node)? || (is_fk[i] && isa(&val, &c.model)?) {
+            if is_plain_scalar(&val) || !isa(&val, &c.node)? || (is_fk[i] && isa(&val, &c.model)?) {
                 values.push(Cell::Val(val, i));
             } else {
                 values.push(Cell::Node(val));
@@ -743,7 +778,7 @@ fn values_row<'py>(
                 Cell::Val(v, column) => {
                     let conv = &converters[*column];
                     match &conv.db_value {
-                        Some(f) => match convert::apply(&conv.plan, v, ctx.c) {
+                        Some(f) => match convert::apply(conv.plan, v, ctx.c) {
                             Some(same) => ctx.value(&same, Converter::NoConvert, true)?,
                             None => ctx.value(v, Converter::Fn(f), true)?,
                         },

@@ -7,7 +7,7 @@ use crate::classes::{
     isa, CSQ_PARENTHESES_ALWAYS, CSQ_PARENTHESES_GROUPED, CSQ_PARENTHESES_NEVER,
     CSQ_PARENTHESES_UNNESTED, SCOPE_COLUMN, SCOPE_CTE, SCOPE_NORMAL, SCOPE_SOURCE, SCOPE_VALUES,
 };
-use crate::ctx::{Converter, Ctx, Over};
+use crate::ctx::{Conv, Converter, Ctx, Over};
 use crate::nodes::basic;
 
 /// `Query.__sql__`: the WITH clause.
@@ -72,11 +72,10 @@ fn apply_alias<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()
     if ctx.scope() == SCOPE_SOURCE {
         let explicit = node.getattr(intern!(py, "_alias"))?;
         if explicit.is_truthy()? {
-            ctx.aliases.set(node, &explicit.extract::<String>()?)?;
+            ctx.aliases.set(node, explicit.extract::<&str>()?)?;
         }
-        let a = ctx.aliases.get(node)?;
         ctx.literal(" AS ");
-        ctx.entity(&[&a])?;
+        ctx.alias_entity(node)?;
     }
     Ok(())
 }
@@ -85,10 +84,9 @@ fn apply_column<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<(
     let py = ctx.py;
     let explicit = node.getattr(intern!(py, "_alias"))?;
     if explicit.is_truthy()? {
-        ctx.aliases.set(node, &explicit.extract::<String>()?)?;
+        ctx.aliases.set(node, explicit.extract::<&str>()?)?;
     }
-    let a = ctx.aliases.get(node)?;
-    ctx.entity(&[&a])
+    ctx.alias_entity(node)
 }
 
 // Select.__sql__ (also ModelSelect via __sql_selection__)
@@ -106,7 +104,7 @@ pub fn select<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()>
     let is_source = ctx.scope() == SCOPE_SOURCE && !ctx.state.flags.in_projection;
     let over = Over::default()
         .scope(SCOPE_NORMAL)
-        .converter(None)
+        .converter(Conv::None)
         .in_expr(false)
         .in_function(false)
         .in_projection(false)
@@ -249,19 +247,20 @@ pub fn compound_select<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyR
     let parens = subquery_parens(ctx);
     let lhs = node.getattr(intern!(py, "lhs"))?;
     let rhs = node.getattr(intern!(py, "rhs"))?;
-    let op: String = node.getattr(intern!(py, "op"))?.extract()?;
+    let op = node.getattr(intern!(py, "op"))?;
+    let op: &str = op.extract()?;
     ctx.with(Over::default().parens(parens).bare_subquery(false), |ctx| {
         // Correlated rhs refs must resolve to the enclosing aliases: the rhs
         // renders in a fresh alias scope seeded with the aliases known before
         // the lhs was rendered, so its own sources still get fresh aliases.
         let outer = ctx.aliases.snapshot(py)?;
-        member_sql(ctx, &op, &lhs, true)?;
+        member_sql(ctx, op, &lhs, true)?;
         ctx.literal(" ");
-        ctx.literal(&op);
+        ctx.literal(op);
         ctx.literal(" ");
         ctx.with_alias_scope(|ctx| {
             ctx.aliases.seed(py, &outer)?;
-            member_sql(ctx, &op, &rhs, false)
+            member_sql(ctx, op, &rhs, false)
         })?;
         ctx.with(Over::default().scope(SCOPE_VALUES), |ctx| {
             apply_ordering(ctx, node)

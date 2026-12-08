@@ -11,7 +11,9 @@ use std::rc::Rc;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator, PyList, PyString, PyTuple};
 
-use crate::classes::{classes, is_plain_scalar, isa, Classes, PtrMap, SCOPE_COLUMN, SCOPE_NORMAL};
+use crate::classes::{
+    classes, is_plain_scalar, isa, meta_table, Classes, PtrMap, SCOPE_COLUMN, SCOPE_NORMAL,
+};
 use crate::convert;
 use crate::nodes;
 use crate::Unsupported;
@@ -86,58 +88,180 @@ impl Conv {
     }
 }
 
-// Keys are interned: `get_item(&str)` would build a new Python string per
-// lookup, and these run on every render.
-fn opt_obj(d: &Bound<'_, PyDict>, key: &Bound<'_, PyString>) -> PyResult<Option<Py<PyAny>>> {
-    match d.get_item(key)? {
-        Some(v) if v.is_truthy()? => Ok(Some(v.unbind())),
-        _ => Ok(None),
-    }
+/// The settings the renderer reads, in the order of `Settings::values`.
+const SETTING_NAMES: [&str; SETTINGS] = [
+    "param",
+    "quote",
+    "operations",
+    "nulls_ordering",
+    "limit_max",
+    "for_update",
+    "use_concat_function",
+    "compound_select_parentheses",
+    "conflict_statement",
+    "conflict_update",
+    "converter",
+    "in_expr",
+    "in_function",
+    "bare_subquery",
+    "in_projection",
+    "subquery",
+    "is_fk_expr",
+    "value_literals",
+];
+const SETTINGS: usize = 18;
+const PARAM: usize = 0;
+const QUOTE: usize = 1;
+const OPERATIONS: usize = 2;
+const NULLS_ORDERING: usize = 3;
+const LIMIT_MAX: usize = 4;
+const FOR_UPDATE: usize = 5;
+const USE_CONCAT_FUNCTION: usize = 6;
+const COMPOUND_SELECT_PARENTHESES: usize = 7;
+const CONFLICT_STATEMENT: usize = 8;
+const CONFLICT_UPDATE: usize = 9;
+const CONVERTER: usize = 10;
+const IN_EXPR: usize = 11;
+const IN_FUNCTION: usize = 12;
+const BARE_SUBQUERY: usize = 13;
+const IN_PROJECTION: usize = 14;
+const SUBQUERY: usize = 15;
+const IS_FK_EXPR: usize = 16;
+const VALUE_LITERALS: usize = 17;
+
+/// The key objects of a settings dict seen before, in dict order, each with
+/// the setting it names (or none: `field_types`, `index_schema_prefix`, ...).
+///
+/// `Context(**settings)` builds a new dict per render, but from the same
+/// code, so with the same interned key objects in the same order. Such a
+/// dict is read in one pass, comparing a pointer per key, instead of one
+/// lookup per setting. Holding the keys keeps their addresses from being
+/// reused; a key is an exact `str`, so the same object is the same key.
+struct Layout {
+    keys: Vec<(Py<PyAny>, Option<u8>)>,
 }
 
-fn opt_bool(d: &Bound<'_, PyDict>, key: &Bound<'_, PyString>) -> PyResult<bool> {
-    match d.get_item(key)? {
-        Some(v) => v.is_truthy(),
-        None => Ok(false),
-    }
+/// Layouts kept per thread: one per dialect in use, in practice.
+const LAYOUTS: usize = 4;
+
+thread_local! {
+    static SETTING_LAYOUTS: RefCell<Vec<Layout>> = const { RefCell::new(Vec::new()) };
 }
 
-fn opt_str(d: &Bound<'_, PyDict>, key: &Bound<'_, PyString>) -> PyResult<Option<String>> {
-    match d.get_item(key)? {
-        Some(v) if !v.is_none() => Ok(Some(v.extract()?)),
-        _ => Ok(None),
+/// The values of the settings the renderer reads; `None` for a missing key.
+struct Settings<'py> {
+    values: [Option<Bound<'py, PyAny>>; SETTINGS],
+}
+
+impl<'py> Settings<'py> {
+    fn read(d: &Bound<'py, PyDict>) -> PyResult<Self> {
+        let mut values: [Option<Bound<'py, PyAny>>; SETTINGS] = Default::default();
+        let known = SETTING_LAYOUTS.with(|layouts| {
+            let layouts = layouts.borrow();
+            'layout: for layout in layouts.iter() {
+                if layout.keys.len() != d.len() {
+                    continue;
+                }
+                for ((k, v), (seen, slot)) in d.iter().zip(&layout.keys) {
+                    if !k.is(seen) {
+                        values = Default::default();
+                        continue 'layout;
+                    }
+                    if let Some(slot) = slot {
+                        values[*slot as usize] = Some(v);
+                    }
+                }
+                return true;
+            }
+            false
+        });
+        if known {
+            return Ok(Settings { values });
+        }
+        // A new layout: name each key by its content. A key that is not an
+        // exact `str` could equal a setting name in its own way, so such a
+        // dict is read with one lookup per setting and not remembered.
+        let mut keys = Vec::with_capacity(d.len());
+        let mut plain = true;
+        for (k, v) in d.iter() {
+            if !k.is_exact_instance_of::<PyString>() {
+                plain = false;
+                break;
+            }
+            let name: &str = k.extract()?;
+            let slot = SETTING_NAMES.iter().position(|n| *n == name);
+            if let Some(slot) = slot {
+                values[slot] = Some(v);
+            }
+            keys.push((k.unbind(), slot.map(|s| s as u8)));
+        }
+        if !plain {
+            for (slot, name) in SETTING_NAMES.iter().enumerate() {
+                values[slot] = d.get_item(name)?;
+            }
+            return Ok(Settings { values });
+        }
+        SETTING_LAYOUTS.with(|layouts| {
+            let mut layouts = layouts.borrow_mut();
+            if layouts.len() == LAYOUTS {
+                layouts.remove(0);
+            }
+            layouts.push(Layout { keys });
+        });
+        Ok(Settings { values })
+    }
+
+    /// `settings.get(name)` when truthy.
+    fn obj(&self, slot: usize) -> PyResult<Option<Py<PyAny>>> {
+        match &self.values[slot] {
+            Some(v) if v.is_truthy()? => Ok(Some(v.clone().unbind())),
+            _ => Ok(None),
+        }
+    }
+
+    fn bool(&self, slot: usize) -> PyResult<bool> {
+        match &self.values[slot] {
+            Some(v) => v.is_truthy(),
+            None => Ok(false),
+        }
+    }
+
+    fn str(&self, slot: usize) -> PyResult<Option<String>> {
+        match &self.values[slot] {
+            Some(v) if !v.is_none() => Ok(Some(v.extract()?)),
+            _ => Ok(None),
+        }
     }
 }
 
 impl Dialect {
-    pub fn from_dict(d: &Bound<'_, PyDict>) -> PyResult<Self> {
-        let compound_select_parentheses =
-            match d.get_item(intern!(d.py(), "compound_select_parentheses"))? {
-                Some(v) if !v.is_none() => Some(v.extract::<i64>()?),
-                _ => None,
-            };
-        let quote = match opt_str(d, intern!(d.py(), "quote"))? {
+    fn from_settings(s: &Settings<'_>, d: &Bound<'_, PyDict>) -> PyResult<Self> {
+        let compound_select_parentheses = match &s.values[COMPOUND_SELECT_PARENTHESES] {
+            Some(v) if !v.is_none() => Some(v.extract::<i64>()?),
+            _ => None,
+        };
+        let quote = match s.str(QUOTE)? {
             Some(q) => {
                 let mut it = q.chars();
                 (it.next().unwrap_or('"'), it.next().unwrap_or('"'))
             }
             None => ('"', '"'),
         };
-        let operations = match d.get_item(intern!(d.py(), "operations"))? {
-            Some(v) if v.is_truthy()? => Some(v.cast_into::<PyDict>()?.unbind()),
+        let operations = match &s.values[OPERATIONS] {
+            Some(v) if v.is_truthy()? => Some(v.clone().cast_into::<PyDict>()?.unbind()),
             _ => None,
         };
         Ok(Dialect {
-            param: opt_str(d, intern!(d.py(), "param"))?,
+            param: s.str(PARAM)?,
             quote,
             operations,
-            nulls_ordering: opt_bool(d, intern!(d.py(), "nulls_ordering"))?,
-            limit_max: opt_obj(d, intern!(d.py(), "limit_max"))?,
-            for_update: opt_bool(d, intern!(d.py(), "for_update"))?,
-            use_concat_function: opt_bool(d, intern!(d.py(), "use_concat_function"))?,
+            nulls_ordering: s.bool(NULLS_ORDERING)?,
+            limit_max: s.obj(LIMIT_MAX)?,
+            for_update: s.bool(FOR_UPDATE)?,
+            use_concat_function: s.bool(USE_CONCAT_FUNCTION)?,
             compound_select_parentheses,
-            conflict_statement: opt_obj(d, intern!(d.py(), "conflict_statement"))?,
-            conflict_update: opt_obj(d, intern!(d.py(), "conflict_update"))?,
+            conflict_statement: s.obj(CONFLICT_STATEMENT)?,
+            conflict_update: s.obj(CONFLICT_UPDATE)?,
             // Not copied: nothing writes to the settings dict during a render,
             // and every user of `raw` copies it before changing anything.
             raw: d.clone().unbind(),
@@ -164,19 +288,19 @@ impl Dialect {
 }
 
 impl Flags {
-    pub fn from_dict(d: &Bound<'_, PyDict>) -> PyResult<Self> {
+    fn from_settings(s: &Settings<'_>) -> PyResult<Self> {
         Ok(Flags {
-            converter: match opt_obj(d, intern!(d.py(), "converter"))? {
+            converter: match s.obj(CONVERTER)? {
                 Some(f) => Conv::Callable(f),
                 None => Conv::None,
             },
-            in_expr: opt_bool(d, intern!(d.py(), "in_expr"))?,
-            in_function: opt_bool(d, intern!(d.py(), "in_function"))?,
-            bare_subquery: opt_bool(d, intern!(d.py(), "bare_subquery"))?,
-            in_projection: opt_bool(d, intern!(d.py(), "in_projection"))?,
-            subquery: opt_bool(d, intern!(d.py(), "subquery"))?,
-            is_fk_expr: opt_bool(d, intern!(d.py(), "is_fk_expr"))?,
-            value_literals: opt_bool(d, intern!(d.py(), "value_literals"))?,
+            in_expr: s.bool(IN_EXPR)?,
+            in_function: s.bool(IN_FUNCTION)?,
+            bare_subquery: s.bool(BARE_SUBQUERY)?,
+            in_projection: s.bool(IN_PROJECTION)?,
+            subquery: s.bool(SUBQUERY)?,
+            is_fk_expr: s.bool(IS_FK_EXPR)?,
+            value_literals: s.bool(VALUE_LITERALS)?,
         })
     }
 }
@@ -265,9 +389,17 @@ pub struct AliasManager {
     /// lookup costs a Python-level `__hash__` call; the same object always maps
     /// to the same alias within a level. The dict of the level holds every
     /// object entered here, so an address cannot be reused while it is listed.
-    by_id: Vec<PtrMap<String>>,
+    by_id: Vec<PtrMap<AliasEntry>>,
     current: usize, // 1-based like peewee's `_current_index`
     counter: usize,
+}
+
+#[derive(Clone)]
+pub struct AliasEntry {
+    alias: String,
+    /// The source's own `_alias` has been applied at this level (see
+    /// `AliasManager::settled`).
+    settled: bool,
 }
 
 impl AliasManager {
@@ -306,9 +438,34 @@ impl AliasManager {
                     alias
                 }
             };
-            self.by_id[level].insert(key, alias);
+            self.by_id[level].insert(
+                key,
+                AliasEntry {
+                    alias,
+                    settled: false,
+                },
+            );
         }
-        Ok(&self.by_id[level][&key])
+        Ok(&self.by_id[level][&key].alias)
+    }
+
+    /// Whether `source` went through `if self._alias: mapping[self] =
+    /// self._alias` at this level and still has the alias it got then. A
+    /// table is referenced once per column of the query; its `_alias` does
+    /// not change during a render, so it is read for the first reference only.
+    #[inline]
+    pub fn settled(&self, source: &Bound<'_, PyAny>) -> bool {
+        self.by_id[self.current - 1]
+            .get(&(source.as_ptr() as usize))
+            .is_some_and(|e| e.settled)
+    }
+
+    /// Record that `source`'s own `_alias` is applied; call after `get`.
+    #[inline]
+    pub fn settle(&mut self, source: &Bound<'_, PyAny>) {
+        if let Some(e) = self.by_id[self.current - 1].get_mut(&(source.as_ptr() as usize)) {
+            e.settled = true;
+        }
     }
 
     /// `alias_manager[source] = alias`.
@@ -317,7 +474,10 @@ impl AliasManager {
         let level = self.current - 1;
         // The same object already carries this alias at this level: storing
         // it again changes nothing.
-        if self.by_id[level].get(&key).is_some_and(|a| a == alias) {
+        if self.by_id[level]
+            .get(&key)
+            .is_some_and(|e| e.alias == alias)
+        {
             return Ok(());
         }
         let m = self.map(source.py());
@@ -331,7 +491,13 @@ impl AliasManager {
             }
         }
         m.set_item(source, alias)?;
-        self.by_id[level].insert(key, alias.to_string());
+        self.by_id[level].insert(
+            key,
+            AliasEntry {
+                alias: alias.to_string(),
+                settled: false,
+            },
+        );
         Ok(())
     }
 
@@ -360,16 +526,15 @@ impl AliasManager {
     }
 
     /// `dict(alias_manager.mapping)`: a copy of the current level.
-    pub fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyDict>, PtrMap<String>)> {
-        Ok((self.map(py).copy()?, self.by_id[self.current - 1].clone()))
+    pub fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<AliasSnapshot<'py>> {
+        Ok(AliasSnapshot(
+            self.map(py).copy()?,
+            self.by_id[self.current - 1].clone(),
+        ))
     }
 
     /// `alias_manager.mapping.update(snapshot)`.
-    pub fn seed(
-        &mut self,
-        py: Python<'_>,
-        snap: &(Bound<'_, PyDict>, PtrMap<String>),
-    ) -> PyResult<()> {
+    pub fn seed(&mut self, py: Python<'_>, snap: &AliasSnapshot<'_>) -> PyResult<()> {
         self.map(py).update(snap.0.as_mapping())?;
         let ids = &mut self.by_id[self.current - 1];
         for (k, v) in &snap.1 {
@@ -378,6 +543,9 @@ impl AliasManager {
         Ok(())
     }
 }
+
+/// A copy of one alias level: the dict and its identity entries.
+pub struct AliasSnapshot<'py>(Bound<'py, PyDict>, PtrMap<AliasEntry>);
 
 pub struct Ctx<'py> {
     pub py: Python<'py>,
@@ -393,6 +561,12 @@ pub struct Ctx<'py> {
     /// same query. If the render fails, the Python side gives these items
     /// back to peewee's fallback render (see `lib.rs`).
     pub consumed: Consumed,
+    /// `model._meta.table` per model class, read once per render: every
+    /// column of the query asks for its model's table. Metadata is not
+    /// expected to change while a query renders.
+    tables: PtrMap<(Bound<'py, PyAny>, Bound<'py, PyAny>)>,
+    /// The kinds of the node types met in this render (see `nodes::kind_of`).
+    pub kinds: nodes::KindCache,
 }
 
 /// `(iterator, tuple of the items read from it)`, in reading order.
@@ -406,20 +580,23 @@ impl<'py> Ctx<'py> {
         settings: &Bound<'py, PyDict>,
         consumed: Consumed,
     ) -> PyResult<Self> {
+        let read = Settings::read(settings)?;
         Ok(Ctx {
             py,
             c: classes(py)?,
             sql: String::with_capacity(256),
             values: Vec::new(),
-            dialect: Dialect::from_dict(settings)?,
+            dialect: Dialect::from_settings(&read, settings)?,
             state: State {
                 scope,
                 parentheses,
-                flags: Flags::from_dict(settings)?,
+                flags: Flags::from_settings(&read)?,
             },
             stack: Vec::new(),
             aliases: AliasManager::new(py),
             consumed,
+            tables: PtrMap::default(),
+            kinds: nodes::KindCache::default(),
         })
     }
 
@@ -440,6 +617,8 @@ impl<'py> Ctx<'py> {
             stack: Vec::new(),
             aliases: AliasManager::new(self.py),
             consumed: Rc::clone(&self.consumed),
+            tables: PtrMap::default(),
+            kinds: nodes::KindCache::default(),
         })
     }
 
@@ -489,6 +668,18 @@ impl<'py> Ctx<'py> {
         }
         let n = obj.len()?;
         (0..n).map(|i| obj.get_item(i)).collect()
+    }
+
+    /// `model._meta.table` for a model class.
+    pub fn model_table(&mut self, model: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        let key = model.as_ptr() as usize;
+        if let Some((_, table)) = self.tables.get(&key) {
+            return Ok(table.clone());
+        }
+        let table = meta_table(&model.getattr(intern!(self.py, "_meta"))?, self.c)?;
+        // Holding the model keeps `key` from being reused.
+        self.tables.insert(key, (model.clone(), table.clone()));
+        Ok(table)
     }
 
     #[inline]
@@ -737,6 +928,7 @@ impl<'py> Ctx<'py> {
 /// One quoted `Entity` path part, written to `sql`.
 #[inline]
 fn push_quoted(sql: &mut String, (open, close): (char, char), part: &str) {
+    sql.reserve(part.len() + 8);
     sql.push(open);
     if part.contains(open) {
         let mut both = String::with_capacity(open.len_utf8() + close.len_utf8());

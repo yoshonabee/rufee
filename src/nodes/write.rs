@@ -17,7 +17,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySet, PyString, PyTuple};
 
 use crate::classes::{
-    is_mapping, is_node, is_plain_scalar, isa, meta_table, SCOPE_NORMAL, SCOPE_SOURCE, SCOPE_VALUES,
+    is_mapping, is_node, is_plain_scalar, isa, SCOPE_NORMAL, SCOPE_SOURCE, SCOPE_VALUES,
 };
 use crate::convert;
 use crate::ctx::{Converter, Ctx, Over};
@@ -32,12 +32,7 @@ fn write_query_prelude<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyR
     // `_ModelWriteQueryHelper._set_table_alias` uses `self.model._meta.table`;
     // the plain `_WriteQuery` version uses `self.table` (a `Table`).
     let table = if isa(node, &ctx.c.model_write_query_helper)? {
-        meta_table(
-            &node
-                .getattr(intern!(py, "model"))?
-                .getattr(intern!(py, "_meta"))?,
-            ctx.c,
-        )?
+        ctx.model_table(&node.getattr(intern!(py, "model"))?)?
     } else {
         node.getattr(intern!(py, "table"))?
     };

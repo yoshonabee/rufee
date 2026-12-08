@@ -3,13 +3,13 @@
 //! Each family lives in its own module so node types can be added without
 //! touching the others. Anything not matched raises `Unsupported`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::PyType;
 
-use crate::classes::{is_model, isa, meta_table, PtrMap};
+use crate::classes::{is_model, isa, PtrMap};
 use crate::ctx::{Converter, Ctx};
 
 pub mod basic;
@@ -96,8 +96,45 @@ pub struct Traits {
     pub foreign_key_field: bool,
 }
 
+/// The kinds of a render's node types, in front of the per-thread map: a
+/// query uses a dozen types or so, and a slot here is read without the
+/// thread-local access and the hashing. Types listed in the map are never
+/// freed, so an address stays the type it was.
+pub struct KindCache([Cell<(usize, Kind, Traits)>; KIND_SLOTS]);
+
+const KIND_SLOTS: usize = 32;
+
+impl Default for KindCache {
+    fn default() -> Self {
+        KindCache(std::array::from_fn(|_| {
+            Cell::new((0, Kind::Plain, Traits::default()))
+        }))
+    }
+}
+
+#[inline]
+fn kind_slot(key: usize) -> usize {
+    ((key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize
+}
+
+#[inline]
 fn kind_of<'py>(ctx: &Ctx<'py>, obj: &Bound<'py, PyAny>) -> PyResult<(Kind, Traits)> {
     let key = obj.get_type_ptr() as usize;
+    let slot = &ctx.kinds.0[kind_slot(key)];
+    let (seen, kind, traits) = slot.get();
+    if seen == key {
+        return Ok((kind, traits));
+    }
+    let (kind, traits) = kind_of_type(ctx, obj, key)?;
+    slot.set((key, kind, traits));
+    Ok((kind, traits))
+}
+
+fn kind_of_type<'py>(
+    ctx: &Ctx<'py>,
+    obj: &Bound<'py, PyAny>,
+    key: usize,
+) -> PyResult<(Kind, Traits)> {
     if let Some(k) = KINDS.with(|m| m.borrow().get(&key).map(|(k, t, _)| (*k, *t))) {
         return Ok(k);
     }
@@ -274,7 +311,7 @@ pub fn render<'py>(ctx: &mut Ctx<'py>, obj: &Bound<'py, PyAny>) -> PyResult<()> 
         Kind::UnknownNode => Err(ctx.unsupported(&format!("node type {}", obj.get_type().name()?))),
         Kind::ModelClass => {
             // Context.sql(): a Model class renders as its table.
-            let table = meta_table(&obj.getattr(intern!(py, "_meta"))?, ctx.c)?;
+            let table = ctx.model_table(obj)?;
             ctx.sql(&table)
         }
         Kind::Context => {

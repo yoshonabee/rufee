@@ -3,7 +3,7 @@
 use pyo3::intern;
 use pyo3::prelude::*;
 
-use crate::classes::{meta_table, SCOPE_COLUMN, SCOPE_NORMAL, SCOPE_SOURCE, SCOPE_VALUES};
+use crate::classes::{SCOPE_COLUMN, SCOPE_NORMAL, SCOPE_SOURCE, SCOPE_VALUES};
 use crate::ctx::{Converter, Ctx, Over};
 use crate::nodes::basic;
 
@@ -27,14 +27,21 @@ pub fn table<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> 
         // Return the quoted table name.
         return ctx.entity_path(&node.getattr(intern!(py, "_path"))?);
     }
-    set_explicit_alias(ctx, node)?;
+    let settled = ctx.aliases.settled(node);
+    if !settled {
+        set_explicit_alias(ctx, node)?;
+    }
     if scope == SCOPE_SOURCE {
         // Define the table and its alias.
         ctx.entity_path(&node.getattr(intern!(py, "_path"))?)?;
         ctx.literal(" AS ");
     }
     // Otherwise refer to the table by its alias.
-    ctx.alias_entity(node)
+    ctx.alias_entity(node)?;
+    if !settled {
+        ctx.aliases.settle(node);
+    }
+    Ok(())
 }
 
 // Join.__sql__
@@ -152,10 +159,7 @@ pub fn field<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> 
     if ctx.scope() == SCOPE_VALUES {
         return ctx.entity(&[column_name]);
     }
-    let meta = node
-        .getattr(intern!(py, "model"))?
-        .getattr(intern!(py, "_meta"))?;
-    let table = meta_table(&meta, ctx.c)?;
+    let table = ctx.model_table(&node.getattr(intern!(py, "model"))?)?;
     ctx.with(Over::default().scope(SCOPE_COLUMN), |ctx| {
         ctx.sql(&table)?;
         ctx.literal(".");

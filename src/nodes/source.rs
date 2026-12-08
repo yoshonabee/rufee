@@ -11,7 +11,7 @@ use crate::nodes::basic;
 fn set_explicit_alias<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
     let explicit = node.getattr(intern!(ctx.py, "_alias"))?;
     if explicit.is_truthy()? {
-        ctx.aliases.set(node, explicit.extract::<&str>()?)?;
+        ctx.aliases.set(node, &explicit)?;
     }
     Ok(())
 }
@@ -123,13 +123,13 @@ pub fn values_list<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResul
 // CTE.__sql__
 pub fn cte<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
     let py = ctx.py;
-    let alias = node.getattr(intern!(py, "_alias"))?;
-    let alias: &str = alias.extract()?;
+    let alias_obj = node.getattr(intern!(py, "_alias"))?;
+    let alias: &str = alias_obj.extract()?;
     if ctx.scope() != crate::classes::SCOPE_CTE {
         return ctx.entity(&[alias]);
     }
     ctx.with_alias_scope(|ctx| {
-        ctx.aliases.set(node, alias)?;
+        ctx.aliases.set(node, &alias_obj)?;
         ctx.entity(&[alias])?;
         let columns = node.getattr(intern!(py, "_columns"))?;
         if columns.is_truthy()? {
@@ -210,7 +210,7 @@ pub fn model_alias<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResul
     }
     let alias = node.getattr(intern!(py, "alias"))?;
     if alias.is_truthy()? {
-        ctx.aliases.set(node, alias.extract::<&str>()?)?;
+        ctx.aliases.set(node, &alias)?;
     }
     if ctx.scope() == SCOPE_SOURCE {
         let entity = model

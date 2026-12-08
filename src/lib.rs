@@ -5,9 +5,7 @@
 //! understand raises [`Unsupported`], and the Python side falls back to
 //! peewee's own renderer.
 
-use std::cell::RefCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::rc::Rc;
 
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
@@ -42,14 +40,15 @@ fn render<'py>(
     parentheses: bool,
     settings: &Bound<'py, PyDict>,
 ) -> PyResult<(String, Vec<Py<PyAny>>)> {
-    let consumed: ctx::Consumed = Rc::new(RefCell::new(Vec::new()));
+    let outer = ctx::begin_consumed();
     let result = catch_unwind(AssertUnwindSafe(
         || -> PyResult<(String, Vec<Py<PyAny>>)> {
-            let mut c = ctx::Ctx::new(py, scope, parentheses, settings, Rc::clone(&consumed))?;
+            let mut c = ctx::Ctx::new(py, scope, parentheses, settings)?;
             c.sql(query)?;
             Ok(c.finish())
         },
     ));
+    let consumed = ctx::end_consumed(outer);
     let result = match result {
         Ok(r) => r,
         Err(panic) => {
@@ -73,7 +72,6 @@ fn render<'py>(
 const CONSUMED_ATTR: &str = "_rufee_consumed";
 
 fn attach_consumed(py: Python<'_>, err: PyErr, consumed: &ctx::Consumed) -> PyErr {
-    let consumed = consumed.borrow();
     if consumed.is_empty() {
         return err;
     }

@@ -207,3 +207,83 @@ pub const CSQ_PARENTHESES_NEVER: i64 = 0;
 pub const CSQ_PARENTHESES_ALWAYS: i64 = 1;
 pub const CSQ_PARENTHESES_UNNESTED: i64 = 2;
 pub const CSQ_PARENTHESES_GROUPED: i64 = 3;
+
+/// A map keyed by object address that holds its first few entries inline:
+/// the sources and models of one query are few, and a render that stays
+/// within them allocates nothing here.
+#[derive(Clone)]
+pub struct SmallPtrMap<V> {
+    inline: [Option<(usize, V)>; SMALL_PTR_MAP],
+    more: PtrMap<V>,
+}
+
+const SMALL_PTR_MAP: usize = 4;
+
+impl<V> Default for SmallPtrMap<V> {
+    fn default() -> Self {
+        SmallPtrMap {
+            inline: std::array::from_fn(|_| None),
+            more: PtrMap::default(),
+        }
+    }
+}
+
+impl<V> SmallPtrMap<V> {
+    #[inline]
+    pub fn get(&self, key: usize) -> Option<&V> {
+        for slot in &self.inline {
+            match slot {
+                Some((k, v)) if *k == key => return Some(v),
+                Some(_) => {}
+                // Slots fill in order and are only emptied all at once.
+                None => return None,
+            }
+        }
+        self.more.get(&key)
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, key: usize) -> Option<&mut V> {
+        for slot in &mut self.inline {
+            match slot {
+                Some((k, v)) if *k == key => return Some(v),
+                Some(_) => {}
+                None => return None,
+            }
+        }
+        self.more.get_mut(&key)
+    }
+
+    /// Add or replace the entry of `key`.
+    pub fn insert(&mut self, key: usize, value: V) {
+        for slot in &mut self.inline {
+            match slot {
+                Some((k, v)) if *k == key => {
+                    *v = value;
+                    return;
+                }
+                Some(_) => {}
+                None => {
+                    *slot = Some((key, value));
+                    return;
+                }
+            }
+        }
+        self.more.insert(key, value);
+    }
+
+    pub fn clear(&mut self) {
+        for slot in &mut self.inline {
+            *slot = None;
+        }
+        self.more.clear();
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (usize, &V)> {
+        self.inline
+            .iter()
+            .flatten()
+            .map(|(k, v)| (*k, v))
+            .chain(self.more.iter().map(|(k, v)| (*k, v)))
+    }
+}

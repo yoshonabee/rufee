@@ -37,7 +37,7 @@ fn write_query_prelude<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyR
         node.getattr(intern!(py, "table"))?
     };
     let name = table.getattr(intern!(py, "__name__"))?;
-    ctx.aliases.set(&table, name.extract::<&str>()?)
+    ctx.aliases.set(&table, &name)
 }
 
 /// `_WriteQuery.apply_returning`.

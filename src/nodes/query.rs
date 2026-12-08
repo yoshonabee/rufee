@@ -72,7 +72,7 @@ fn apply_alias<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()
     if ctx.scope() == SCOPE_SOURCE {
         let explicit = node.getattr(intern!(py, "_alias"))?;
         if explicit.is_truthy()? {
-            ctx.aliases.set(node, explicit.extract::<&str>()?)?;
+            ctx.aliases.set(node, &explicit)?;
         }
         ctx.literal(" AS ");
         ctx.alias_entity(node)?;
@@ -84,7 +84,7 @@ fn apply_column<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<(
     let py = ctx.py;
     let explicit = node.getattr(intern!(py, "_alias"))?;
     if explicit.is_truthy()? {
-        ctx.aliases.set(node, explicit.extract::<&str>()?)?;
+        ctx.aliases.set(node, &explicit)?;
     }
     ctx.alias_entity(node)
 }
@@ -253,13 +253,13 @@ pub fn compound_select<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyR
         // Correlated rhs refs must resolve to the enclosing aliases: the rhs
         // renders in a fresh alias scope seeded with the aliases known before
         // the lhs was rendered, so its own sources still get fresh aliases.
-        let outer = ctx.aliases.snapshot(py)?;
+        let outer = ctx.aliases.snapshot()?;
         member_sql(ctx, op, &lhs, true)?;
         ctx.literal(" ");
         ctx.literal(op);
         ctx.literal(" ");
         ctx.with_alias_scope(|ctx| {
-            ctx.aliases.seed(py, &outer)?;
+            ctx.aliases.seed(&outer)?;
             member_sql(ctx, op, &rhs, false)
         })?;
         ctx.with(Over::default().scope(SCOPE_VALUES), |ctx| {

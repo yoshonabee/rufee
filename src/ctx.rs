@@ -6,13 +6,12 @@
 
 use pyo3::intern;
 use std::cell::RefCell;
-use std::rc::Rc;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator, PyList, PyString, PyTuple};
 
 use crate::classes::{
-    classes, is_plain_scalar, isa, meta_table, Classes, PtrMap, SCOPE_COLUMN, SCOPE_NORMAL,
+    classes, is_plain_scalar, isa, meta_table, Classes, SmallPtrMap, SCOPE_COLUMN, SCOPE_NORMAL,
 };
 use crate::convert;
 use crate::nodes;
@@ -381,47 +380,94 @@ impl Over {
 
 /// peewee's `AliasManager`: a stack of `{source: alias}` dicts keyed with
 /// Python hashing (sources define `__hash__`/`__eq__`), one counter.
-pub struct AliasManager {
-    /// Source of truth: peewee semantics, keyed with Python hash/eq.
-    mapping: Vec<Py<PyDict>>,
-    /// Identity fast path per level: object address -> alias. Sources are
-    /// looked up many times per query (every column reference) and each dict
-    /// lookup costs a Python-level `__hash__` call; the same object always maps
-    /// to the same alias within a level. The dict of the level holds every
-    /// object entered here, so an address cannot be reused while it is listed.
-    by_id: Vec<PtrMap<AliasEntry>>,
+pub struct AliasManager<'py> {
+    /// The first level, which every query has.
+    first: AliasLevel<'py>,
+    /// The levels above it (CTEs, the right side of a compound select).
+    deeper: Vec<AliasLevel<'py>>,
     current: usize, // 1-based like peewee's `_current_index`
     counter: usize,
 }
 
+struct AliasLevel<'py> {
+    /// Source of truth: peewee semantics, keyed with Python hash/eq.
+    mapping: Bound<'py, PyDict>,
+    /// Identity fast path: object address -> alias. Sources are looked up
+    /// many times per query (every column reference) and each dict lookup
+    /// costs a Python-level `__hash__` call; the same object always maps to
+    /// the same alias within a level. `mapping` holds every object entered
+    /// here, so an address cannot be reused while it is listed.
+    by_id: SmallPtrMap<AliasEntry<'py>>,
+}
+
+impl<'py> AliasLevel<'py> {
+    fn new(py: Python<'py>) -> Self {
+        AliasLevel {
+            mapping: PyDict::new(py),
+            by_id: SmallPtrMap::default(),
+        }
+    }
+}
+
 #[derive(Clone)]
-pub struct AliasEntry {
-    alias: String,
+pub struct AliasEntry<'py> {
+    /// The alias, a `str`: the object stored in the level's dict.
+    alias: Bound<'py, PyAny>,
     /// The source's own `_alias` has been applied at this level (see
     /// `AliasManager::settled`).
     settled: bool,
 }
 
-impl AliasManager {
-    fn new(py: Python<'_>) -> Self {
+/// `'t%d' % counter` as a Python `str`.
+fn counter_alias(py: Python<'_>, counter: usize) -> Bound<'_, PyAny> {
+    let mut buf = [0u8; 24];
+    let mut at = buf.len();
+    let mut n = counter;
+    loop {
+        at -= 1;
+        buf[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    at -= 1;
+    buf[at] = b't';
+    let text = std::str::from_utf8(&buf[at..]).expect("ascii digits");
+    PyString::new(py, text).into_any()
+}
+
+impl<'py> AliasManager<'py> {
+    fn new(py: Python<'py>) -> Self {
         AliasManager {
-            mapping: vec![PyDict::new(py).unbind()],
-            by_id: vec![PtrMap::default()],
+            first: AliasLevel::new(py),
+            deeper: Vec::new(),
             current: 1,
             counter: 0,
         }
     }
 
-    fn map<'py>(&self, py: Python<'py>) -> Bound<'py, PyDict> {
-        self.mapping[self.current - 1].bind(py).clone()
+    #[inline]
+    fn level(&self) -> &AliasLevel<'py> {
+        match self.current {
+            1 => &self.first,
+            n => &self.deeper[n - 2],
+        }
     }
 
-    /// `alias_manager.add(source)` / `alias_manager[source]`.
-    pub fn get(&mut self, source: &Bound<'_, PyAny>) -> PyResult<&str> {
+    #[inline]
+    fn level_mut(&mut self) -> &mut AliasLevel<'py> {
+        match self.current {
+            1 => &mut self.first,
+            n => &mut self.deeper[n - 2],
+        }
+    }
+
+    /// `alias_manager.add(source)` / `alias_manager[source]`: the alias, a `str`.
+    pub fn get(&mut self, source: &Bound<'py, PyAny>) -> PyResult<&Bound<'py, PyAny>> {
         let key = source.as_ptr() as usize;
-        let level = self.current - 1;
-        if !self.by_id[level].contains_key(&key) {
-            let m = self.map(source.py());
+        if self.level().by_id.get(key).is_none() {
+            let m = self.level().mapping.clone();
             // An empty level holds no equal source: `set_item` below hashes
             // the source (and raises for an unhashable one) as the lookup would.
             let found = if m.is_empty() {
@@ -430,15 +476,19 @@ impl AliasManager {
                 m.get_item(source)?
             };
             let alias = match found {
-                Some(a) => a.extract::<String>()?,
+                Some(alias) => {
+                    alias.extract::<&str>()?;
+                    alias
+                }
                 None => {
+                    // `self._counter += 1` comes first in peewee too.
                     self.counter += 1;
-                    let alias = format!("t{}", self.counter);
-                    m.set_item(source, &alias)?;
+                    let alias = counter_alias(source.py(), self.counter);
+                    self.level().mapping.set_item(source, &alias)?;
                     alias
                 }
             };
-            self.by_id[level].insert(
+            self.level_mut().by_id.insert(
                 key,
                 AliasEntry {
                     alias,
@@ -446,7 +496,12 @@ impl AliasManager {
                 },
             );
         }
-        Ok(&self.by_id[level][&key].alias)
+        Ok(&self
+            .level()
+            .by_id
+            .get(key)
+            .expect("alias entered above")
+            .alias)
     }
 
     /// Whether `source` went through `if self._alias: mapping[self] =
@@ -454,63 +509,62 @@ impl AliasManager {
     /// table is referenced once per column of the query; its `_alias` does
     /// not change during a render, so it is read for the first reference only.
     #[inline]
-    pub fn settled(&self, source: &Bound<'_, PyAny>) -> bool {
-        self.by_id[self.current - 1]
-            .get(&(source.as_ptr() as usize))
+    pub fn settled(&self, source: &Bound<'py, PyAny>) -> bool {
+        self.level()
+            .by_id
+            .get(source.as_ptr() as usize)
             .is_some_and(|e| e.settled)
     }
 
     /// Record that `source`'s own `_alias` is applied; call after `get`.
     #[inline]
-    pub fn settle(&mut self, source: &Bound<'_, PyAny>) {
-        if let Some(e) = self.by_id[self.current - 1].get_mut(&(source.as_ptr() as usize)) {
+    pub fn settle(&mut self, source: &Bound<'py, PyAny>) {
+        if let Some(e) = self.level_mut().by_id.get_mut(source.as_ptr() as usize) {
             e.settled = true;
         }
     }
 
-    /// `alias_manager[source] = alias`.
-    pub fn set(&mut self, source: &Bound<'_, PyAny>, alias: &str) -> PyResult<()> {
+    /// `alias_manager[source] = alias`. `alias` is a `str`.
+    pub fn set(&mut self, source: &Bound<'py, PyAny>, alias: &Bound<'py, PyAny>) -> PyResult<()> {
         let key = source.as_ptr() as usize;
-        let level = self.current - 1;
+        let text: &str = alias.extract()?;
+        let level = self.level_mut();
         // The same object already carries this alias at this level: storing
         // it again changes nothing.
-        if self.by_id[level]
-            .get(&key)
-            .is_some_and(|e| e.alias == alias)
-        {
-            return Ok(());
+        if let Some(e) = level.by_id.get(key) {
+            if e.alias.is(alias) || e.alias.extract::<&str>()? == text {
+                return Ok(());
+            }
         }
-        let m = self.map(source.py());
         // If an *equal* (not identical) source already had a different alias,
         // other objects' identity entries could now be stale; drop them.
-        if !m.is_empty() {
-            if let Some(prev) = m.get_item(source)? {
-                if prev.extract::<&str>()? != alias {
-                    self.by_id[level].clear();
+        if !level.mapping.is_empty() {
+            if let Some(prev) = level.mapping.get_item(source)? {
+                if prev.extract::<&str>()? != text {
+                    level.by_id.clear();
                 }
             }
         }
-        m.set_item(source, alias)?;
-        self.by_id[level].insert(
+        level.mapping.set_item(source, alias)?;
+        level.by_id.insert(
             key,
             AliasEntry {
-                alias: alias.to_string(),
+                alias: alias.clone(),
                 settled: false,
             },
         );
         Ok(())
     }
 
-    pub fn push(&mut self, py: Python<'_>) {
+    pub fn push(&mut self, py: Python<'py>) {
         self.current += 1;
-        if self.current > self.mapping.len() {
-            self.mapping.push(PyDict::new(py).unbind());
-            self.by_id.push(PtrMap::default());
+        if self.current - 1 > self.deeper.len() {
+            self.deeper.push(AliasLevel::new(py));
         }
         // A reused level is empty: peewee 4's pop() clears it.
     }
 
-    pub fn pop(&mut self, py: Python<'_>) -> PyResult<()> {
+    pub fn pop(&mut self) -> PyResult<()> {
         if self.current == 1 {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "Cannot pop() from empty alias manager.",
@@ -519,33 +573,32 @@ impl AliasManager {
         // peewee 4 clears the level being left, so a later push() at the same
         // depth starts empty (e.g. a second CTE numbers its sources afresh
         // from the shared counter instead of reusing the first CTE's).
-        self.mapping[self.current - 1].bind(py).clear();
-        self.by_id[self.current - 1].clear();
+        let level = self.level_mut();
+        level.mapping.clear();
+        level.by_id.clear();
         self.current -= 1;
         Ok(())
     }
 
     /// `dict(alias_manager.mapping)`: a copy of the current level.
-    pub fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<AliasSnapshot<'py>> {
-        Ok(AliasSnapshot(
-            self.map(py).copy()?,
-            self.by_id[self.current - 1].clone(),
-        ))
+    pub fn snapshot(&self) -> PyResult<AliasSnapshot<'py>> {
+        let level = self.level();
+        Ok(AliasSnapshot(level.mapping.copy()?, level.by_id.clone()))
     }
 
     /// `alias_manager.mapping.update(snapshot)`.
-    pub fn seed(&mut self, py: Python<'_>, snap: &AliasSnapshot<'_>) -> PyResult<()> {
-        self.map(py).update(snap.0.as_mapping())?;
-        let ids = &mut self.by_id[self.current - 1];
-        for (k, v) in &snap.1 {
-            ids.insert(*k, v.clone());
+    pub fn seed(&mut self, snap: &AliasSnapshot<'py>) -> PyResult<()> {
+        let level = self.level_mut();
+        level.mapping.update(snap.0.as_mapping())?;
+        for (k, v) in snap.1.iter() {
+            level.by_id.insert(k, v.clone());
         }
         Ok(())
     }
 }
 
 /// A copy of one alias level: the dict and its identity entries.
-pub struct AliasSnapshot<'py>(Bound<'py, PyDict>, PtrMap<AliasEntry>);
+pub struct AliasSnapshot<'py>(Bound<'py, PyDict>, SmallPtrMap<AliasEntry<'py>>);
 
 pub struct Ctx<'py> {
     pub py: Python<'py>,
@@ -554,23 +607,37 @@ pub struct Ctx<'py> {
     pub values: Vec<Py<PyAny>>,
     pub dialect: Dialect,
     pub state: State,
-    stack: Vec<State>,
-    pub aliases: AliasManager,
-    /// One-shot iterators read during this render, with the items read from
-    /// each. Shared with the scratch contexts of `as_new`, which read the
-    /// same query. If the render fails, the Python side gives these items
-    /// back to peewee's fallback render (see `lib.rs`).
-    pub consumed: Consumed,
+    pub aliases: AliasManager<'py>,
     /// `model._meta.table` per model class, read once per render: every
     /// column of the query asks for its model's table. Metadata is not
     /// expected to change while a query renders.
-    tables: PtrMap<(Bound<'py, PyAny>, Bound<'py, PyAny>)>,
+    tables: SmallPtrMap<(Bound<'py, PyAny>, Bound<'py, PyAny>)>,
     /// The kinds of the node types met in this render (see `nodes::kind_of`).
     pub kinds: nodes::KindCache,
 }
 
 /// `(iterator, tuple of the items read from it)`, in reading order.
-pub type Consumed = Rc<RefCell<Vec<(Py<PyAny>, Py<PyAny>)>>>;
+pub type Consumed = Vec<(Py<PyAny>, Py<PyAny>)>;
+
+thread_local! {
+    /// One-shot iterators read by the render running on this thread, with
+    /// the items read from each. The scratch contexts of `as_new` read the
+    /// same query and record here too. If the render fails, the Python side
+    /// gives these items back to peewee's fallback render (see `lib.rs`).
+    static CONSUMED: RefCell<Consumed> = const { RefCell::new(Vec::new()) };
+}
+
+/// Start recording for a new render: returns the list of the render this one
+/// interrupts (a converter may render another query), to hand back to
+/// `end_consumed`.
+pub fn begin_consumed() -> Consumed {
+    CONSUMED.take()
+}
+
+/// Stop recording: puts `outer` back and returns what this render read.
+pub fn end_consumed(outer: Consumed) -> Consumed {
+    CONSUMED.replace(outer)
+}
 
 impl<'py> Ctx<'py> {
     pub fn new(
@@ -578,7 +645,6 @@ impl<'py> Ctx<'py> {
         scope: u8,
         parentheses: bool,
         settings: &Bound<'py, PyDict>,
-        consumed: Consumed,
     ) -> PyResult<Self> {
         let read = Settings::read(settings)?;
         Ok(Ctx {
@@ -592,10 +658,9 @@ impl<'py> Ctx<'py> {
                 parentheses,
                 flags: Flags::from_settings(&read)?,
             },
-            stack: Vec::new(),
+
             aliases: AliasManager::new(py),
-            consumed,
-            tables: PtrMap::default(),
+            tables: SmallPtrMap::default(),
             kinds: nodes::KindCache::default(),
         })
     }
@@ -614,17 +679,17 @@ impl<'py> Ctx<'py> {
                 parentheses: false,
                 flags: self.state.flags.clone(),
             },
-            stack: Vec::new(),
+
             aliases: AliasManager::new(self.py),
-            consumed: Rc::clone(&self.consumed),
-            tables: PtrMap::default(),
+
+            tables: SmallPtrMap::default(),
             kinds: nodes::KindCache::default(),
         })
     }
 
     /// `for item in obj` over input the caller put in the query: any
     /// iterable. A one-shot iterator is read whole and recorded in
-    /// `consumed`, so a failed render can give its items back to peewee.
+    /// for this render, so that a failed render can give its items back to peewee.
     pub fn iter_input(&self, obj: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
         if let Ok(list) = obj.cast_exact::<PyList>() {
             return Ok(list.iter().collect());
@@ -647,9 +712,7 @@ impl<'py> Ctx<'py> {
             }
         }
         let read = PyTuple::new(self.py, &items)?.into_any().unbind();
-        self.consumed
-            .borrow_mut()
-            .push((obj.clone().unbind(), read));
+        CONSUMED.with(|c| c.borrow_mut().push((obj.clone().unbind(), read)));
         match error {
             Some(e) => Err(e),
             None => Ok(items),
@@ -673,7 +736,7 @@ impl<'py> Ctx<'py> {
     /// `model._meta.table` for a model class.
     pub fn model_table(&mut self, model: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
         let key = model.as_ptr() as usize;
-        if let Some((_, table)) = self.tables.get(&key) {
+        if let Some((_, table)) = self.tables.get(key) {
             return Ok(table.clone());
         }
         let table = meta_table(&model.getattr(intern!(self.py, "_meta"))?, self.c)?;
@@ -727,8 +790,8 @@ impl<'py> Ctx<'py> {
         if let Some(v) = over.value_literals {
             st.flags.value_literals = v;
         }
+        // The state to return to stays here, on the Rust stack.
         let prev = std::mem::replace(&mut self.state, st);
-        self.stack.push(prev);
         if self.state.parentheses {
             self.sql.push('(');
         }
@@ -737,7 +800,7 @@ impl<'py> Ctx<'py> {
         if self.state.parentheses {
             self.sql.push(')');
         }
-        self.state = self.stack.pop().expect("state stack underflow");
+        self.state = prev;
         r
     }
 
@@ -748,7 +811,7 @@ impl<'py> Ctx<'py> {
     {
         self.aliases.push(self.py);
         let r = body(self);
-        self.aliases.pop(self.py)?;
+        self.aliases.pop()?;
         r
     }
 
@@ -781,7 +844,7 @@ impl<'py> Ctx<'py> {
     /// `ctx.sql(Entity(ctx.alias_manager[source]))`.
     pub fn alias_entity(&mut self, source: &Bound<'py, PyAny>) -> PyResult<()> {
         let alias = self.aliases.get(source)?;
-        push_quoted(&mut self.sql, self.dialect.quote, alias);
+        push_quoted(&mut self.sql, self.dialect.quote, alias.extract()?);
         Ok(())
     }
 

@@ -25,14 +25,20 @@
     checked by comparing pointers.
   - *Per query.* `model._meta.table` is read once per model and render, and
     from `_table` when the metadata class keeps peewee's property; a table's
-    alias is looked up without hashing the table again; names, operators and
+    own alias is applied at its first reference; names, operators and
     aliases are written without being copied; the settings dict is no longer
     copied and its keys are interned; the scope stack and the alias tables of
     a query no longer allocate.
 
-  `scripts/bench.py`, rufee 0.2.4 → this version: BENCH_LINE
+  `scripts/bench.py`, rufee 0.2.4 → this version (µs per render, and the
+  ratio to peewee): join select 9.8 → 4.5 (8.1x → 17.6x), simple select
+  7.0 → 3.3, count 4.8 → 2.6, insert 7.1 → 4.9, `insert_many` of 100 rows
+  184 → 42 (6.6x → 29.0x), update 5.8 → 3.5, delete 4.4 → 2.4 (3.7x → 6.7x).
+
   Model metadata and the nodes of a query are assumed not to change while that
-  query is being rendered.
+  query is being rendered: `model._meta.table` and a table's alias are read
+  once per render, and which `db_value` / `adapt` a field has once per column
+  or expression, where peewee reads them at every use.
 
 ## 0.2.4
 

@@ -670,11 +670,14 @@ def test_insert_hashes_a_field_no_more_often_than_peewee():
         class Meta:
             database = db
 
-    for build in (
-        lambda: Thing.insert(a="x", b="y"),
-        lambda: Thing.insert({Thing.a: "x", Thing.b: "y"}),
-        lambda: Thing.insert_many([{Thing.a: "x", Thing.b: "y"}, {Thing.a: "z"}]),
-        lambda: Thing.insert_many([{"a": "x", "b": "y"}, {"a": "z", "b": "w"}, {"a": "v"}]),
+    # (query, the most hashes the render needs): one per lookup by field that
+    # is made, or one per field to rule those lookups out, plus one per value
+    # looked up in the defaults.
+    for build, needed in (
+        (lambda: Thing.insert(a="x", b="y"), 2),
+        (lambda: Thing.insert({Thing.a: "x", Thing.b: "y"}), 2),
+        (lambda: Thing.insert_many([{Thing.a: "x", Thing.b: "y"}, {Thing.a: "z"}]), 5),
+        (lambda: Thing.insert_many([{"a": "x", "b": "y"}, {"a": "z", "b": "w"}, {"a": "v"}]), 3),
     ):
         query = build()
         HashCounting.hashes = 0
@@ -682,4 +685,4 @@ def test_insert_hashes_a_field_no_more_often_than_peewee():
         by_peewee = HashCounting.hashes
         HashCounting.hashes = 0
         assert rufee.Context(**SQLITE).sql(query).query() == expected
-        assert HashCounting.hashes <= by_peewee
+        assert HashCounting.hashes <= needed < by_peewee

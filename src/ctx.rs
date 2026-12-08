@@ -6,6 +6,7 @@
 
 use pyo3::intern;
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator, PyList, PyString, PyTuple};
@@ -273,8 +274,9 @@ struct AliasLevel<'py> {
     /// Identity fast path: object address -> alias. Sources are looked up
     /// many times per query (every column reference) and each dict lookup
     /// costs a Python-level `__hash__` call; the same object always maps to
-    /// the same alias within a level. `mapping` holds every object entered
-    /// here, so an address cannot be reused while it is listed.
+    /// the same alias within a level. Each entry holds its source: `mapping`
+    /// only keeps the first of several equal sources, and the address of one
+    /// that was freed could be reused by another source.
     by_id: SmallPtrMap<AliasEntry<'py>>,
 }
 
@@ -289,6 +291,8 @@ impl<'py> AliasLevel<'py> {
 
 #[derive(Clone)]
 pub struct AliasEntry<'py> {
+    /// The source this entry is for, kept alive so that its address stays its own.
+    _source: Bound<'py, PyAny>,
     /// The alias, a `str`: the object stored in the level's dict.
     alias: Bound<'py, PyAny>,
     /// The source's own `_alias` has been applied at this level (see
@@ -369,6 +373,7 @@ impl<'py> AliasManager<'py> {
             self.level_mut().by_id.insert(
                 key,
                 AliasEntry {
+                    _source: source.clone(),
                     alias,
                     settled: false,
                 },
@@ -427,6 +432,7 @@ impl<'py> AliasManager<'py> {
         level.by_id.insert(
             key,
             AliasEntry {
+                _source: source.clone(),
                 alias: alias.clone(),
                 settled: false,
             },
@@ -486,6 +492,11 @@ pub struct Ctx<'py> {
     pub dialect: Dialect,
     pub state: State,
     pub aliases: AliasManager<'py>,
+    /// One-shot iterators read during this render, with the items read from
+    /// each. Shared with the scratch contexts of `as_new`, which read the
+    /// same query. If the render fails, the Python side gives these items
+    /// back to peewee's fallback render (see `lib.rs`).
+    pub consumed: Consumed,
     /// `model._meta.table` per model class, read once per render: every
     /// column of the query asks for its model's table. Metadata is not
     /// expected to change while a query renders.
@@ -494,28 +505,10 @@ pub struct Ctx<'py> {
     pub kinds: nodes::KindCache,
 }
 
-/// `(iterator, tuple of the items read from it)`, in reading order.
-pub type Consumed = Vec<(Py<PyAny>, Py<PyAny>)>;
-
-thread_local! {
-    /// One-shot iterators read by the render running on this thread, with
-    /// the items read from each. The scratch contexts of `as_new` read the
-    /// same query and record here too. If the render fails, the Python side
-    /// gives these items back to peewee's fallback render (see `lib.rs`).
-    static CONSUMED: RefCell<Consumed> = const { RefCell::new(Vec::new()) };
-}
-
-/// Start recording for a new render: returns the list of the render this one
-/// interrupts (a converter may render another query), to hand back to
-/// `end_consumed`.
-pub fn begin_consumed() -> Consumed {
-    CONSUMED.take()
-}
-
-/// Stop recording: puts `outer` back and returns what this render read.
-pub fn end_consumed(outer: Consumed) -> Consumed {
-    CONSUMED.replace(outer)
-}
+/// `(iterator, tuple of the items read from it)`, in reading order. Owned by
+/// one render and shared with its `as_new` contexts: renders can interleave
+/// on a thread (greenlets), so this cannot be per thread.
+pub type Consumed = Rc<RefCell<Vec<(Py<PyAny>, Py<PyAny>)>>>;
 
 impl<'py> Ctx<'py> {
     pub fn new(
@@ -523,6 +516,7 @@ impl<'py> Ctx<'py> {
         scope: u8,
         parentheses: bool,
         settings: &Bound<'py, PyDict>,
+        consumed: Consumed,
     ) -> PyResult<Self> {
         Ok(Ctx {
             py,
@@ -537,6 +531,7 @@ impl<'py> Ctx<'py> {
             },
 
             aliases: AliasManager::new(py),
+            consumed,
             tables: SmallPtrMap::default(),
             kinds: nodes::KindCache::default(),
         })
@@ -558,7 +553,7 @@ impl<'py> Ctx<'py> {
             },
 
             aliases: AliasManager::new(self.py),
-
+            consumed: Rc::clone(&self.consumed),
             tables: SmallPtrMap::default(),
             kinds: nodes::KindCache::default(),
         })
@@ -589,7 +584,9 @@ impl<'py> Ctx<'py> {
             }
         }
         let read = PyTuple::new(self.py, &items)?.into_any().unbind();
-        CONSUMED.with(|c| c.borrow_mut().push((obj.clone().unbind(), read)));
+        self.consumed
+            .borrow_mut()
+            .push((obj.clone().unbind(), read));
         match error {
             Some(e) => Err(e),
             None => Ok(items),

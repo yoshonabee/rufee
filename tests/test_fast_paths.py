@@ -686,3 +686,75 @@ def test_insert_hashes_a_field_no_more_often_than_peewee():
         HashCounting.hashes = 0
         assert rufee.Context(**SQLITE).sql(query).query() == expected
         assert HashCounting.hashes <= needed < by_peewee
+
+
+# --------------------------------------------------------------------------- sources built mid-render
+
+
+class RefField(peewee.Field):
+    """A db_value that returns a column of a table built for the occasion."""
+
+    def db_value(self, value):
+        name, alias = value.split(":")
+        return peewee.Table(name).alias(alias or None).c.x
+
+
+@pytest.mark.parametrize("refs", [
+    ["a:k", "a:k", "b:z"],
+    ["a:", "a:", "b:"],
+    ["a:k", "b:k", "a:", "c:z", "a:k", "c:"],
+])
+def test_tables_built_and_dropped_during_a_render(refs):
+    """A freed table's address may be reused by another one: aliases go by
+    the table, not by where it was."""
+    db = peewee.SqliteDatabase(":memory:")
+
+    class Thing(peewee.Model):
+        r = RefField()
+
+        class Meta:
+            database = db
+
+    both(Thing.select(Thing.id).where(Thing.r.in_(refs)))
+
+
+def test_renders_interleaved_on_one_thread_keep_their_own_iterators():
+    """Two greenlets render at once and switch inside a generator; the one
+    that falls back must give peewee exactly the items it read itself."""
+    greenlet = pytest.importorskip("greenlet")
+
+    class Unknown(peewee.Node):
+        def __sql__(self, ctx):
+            return ctx.literal("UNK")
+
+    t = peewee.Table("t")
+    tasks = {}
+
+    def build_a(switch):
+        def second():
+            yield 2
+            if switch:
+                tasks["b"].switch()
+            yield 3
+        return (t.select(t.c.id).where(SQL("a = ?", (x for x in [1])))
+                .where(SQL("b = ? AND c = ?", second())).order_by(Unknown()))
+
+    def build_b(switch):
+        def params():
+            yield 1
+            if switch:
+                tasks["a"].switch()
+            yield 2
+        return t.select(t.c.id).where(SQL("a = ? AND b = ?", params()))
+
+    out = {}
+    rufee.configure(mode="rust", fallback=True)
+    tasks["a"] = greenlet.greenlet(
+        lambda: out.__setitem__("a", rufee.Context(**SQLITE).sql(build_a(True)).query()))
+    tasks["b"] = greenlet.greenlet(
+        lambda: out.__setitem__("b", rufee.Context(**SQLITE).sql(build_b(True)).query()))
+    tasks["a"].switch()
+    while not (tasks["a"].dead and tasks["b"].dead):
+        (tasks["b"] if not tasks["b"].dead else tasks["a"]).switch()
+    assert out["a"] == peewee.Context(**SQLITE).sql(build_a(False)).query()
+    assert out["b"] == peewee.Context(**SQLITE).sql(build_b(False)).query()

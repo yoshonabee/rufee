@@ -8,17 +8,31 @@
   out. Rust rendered a collection holding a node, or any `Value`, to check, so
   `x IN (SQL(''),)` became `0 = 1` where peewee writes `x IN ()`, and the
   operand's values went through the column's `db_value` twice.
-- **Faster renders, same output.** Bulk inserts no longer call `Field.__hash__`
-  per cell when a row is a plain dict with `str` keys (a lookup by field is
-  skipped only when no key shares its hash), and a column whose field uses
-  peewee's own `db_value` / `adapt` returns values those would hand back
-  unchanged (`str` into `CharField`, `int` into `IntegerField`, `None`, ...)
-  without calling them. A field that overrides either method, on its class or
-  instance, is called as before. `model._meta.table` is read from `_table`
-  when the metadata class keeps peewee's property; the settings dict is no
-  longer copied per render and its keys are interned. `scripts/bench.py`:
-  `insert_many` of 100 rows 167 → 68 µs, join select 10.9 → 8.7 µs, delete
-  4.0 → 3.3 µs.
+- **Faster renders, same output.** A render no longer makes Python calls whose
+  result is already known:
+  - *Conversions.* A column whose field uses peewee's own `db_value` / `adapt`
+    returns the values those would hand back unchanged (`str` into
+    `CharField`, `int` into `IntegerField`, `None`, ...) without calling them,
+    for insert cells and for values compared with a field in `WHERE` / `SET`.
+    A field that overrides either method, on its class or instance, is called
+    as before, and as often as peewee calls it.
+  - *Type checks.* A value of type exactly `str`, `int`, `float`, `bool`,
+    `bytes` or `None` is recognised by its type, where the renderer asked
+    `isinstance(value, Node)` and the like for every value.
+  - *Insert rows.* Bulk inserts no longer call `Field.__hash__` per cell when a
+    row is a plain dict with `str` keys (a lookup by field is skipped only
+    when no key shares a field's hash); rows that share their key objects are
+    checked by comparing pointers.
+  - *Per query.* `model._meta.table` is read once per model and render, and
+    from `_table` when the metadata class keeps peewee's property; a table's
+    alias is looked up without hashing the table again; names, operators and
+    aliases are written without being copied; the settings dict is no longer
+    copied and its keys are interned; the scope stack and the alias tables of
+    a query no longer allocate.
+
+  `scripts/bench.py`, rufee 0.2.4 → this version: BENCH_LINE
+  Model metadata and the nodes of a query are assumed not to change while that
+  query is being rendered.
 
 ## 0.2.4
 

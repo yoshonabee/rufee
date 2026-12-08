@@ -11,6 +11,8 @@
 //! `conflict_statement` / `conflict_update` / `default_values_insert`) are
 //! called in Python.
 
+use std::cell::OnceCell;
+
 use pyo3::exceptions::{PyIndexError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -21,7 +23,7 @@ use crate::classes::{
 };
 use crate::convert;
 use crate::ctx::{Converter, Ctx, Over};
-use crate::nodes::{basic, query};
+use crate::nodes::{basic, node_traits, query};
 
 /// `_WriteQuery.__sql__`: `Query.__sql__` (the WITH clause) followed by
 /// `_set_table_alias`, which pins the target table's alias to its own name so
@@ -426,12 +428,22 @@ enum Cell<'py> {
     Val(Bound<'py, PyAny>),
 }
 
-/// How one VALUES cell is converted: `column.db_value` (with a plan that may
-/// answer without calling it), or the context's converter for a column that
-/// is not a `Field`.
-struct ColumnConverter<'py> {
-    db_value: Option<Bound<'py, PyAny>>,
-    plan: convert::Plan,
+/// How the plain values of one column are converted
+/// (`converters[column] = column.db_value`).
+enum ColumnConverter<'py> {
+    /// Not a `Field`: the context's converter applies.
+    Context,
+    /// `column.db_value`, read when the columns were resolved.
+    Method(Bound<'py, PyAny>),
+    /// A field whose class uses one of peewee's own `db_value` functions
+    /// (`convert::stock_db_value`). The plan, made for the first cell,
+    /// answers the values peewee would return unchanged; the bound method is
+    /// only built for a value that needs the call.
+    Stock {
+        field: Bound<'py, PyAny>,
+        plan: std::cell::Cell<Option<convert::Plan>>,
+        method: OnceCell<Bound<'py, PyAny>>,
+    },
 }
 
 /// A lookup key of an insert row (`column`, `column.name`,
@@ -489,6 +501,15 @@ impl<'py> FieldKeySkip<'py> {
                 return Ok(true);
             }
         }
+        // Only a row with nothing but `str` keys can use the field hashes: a
+        // row keyed by fields is looked up as usual, without hashing them here.
+        let mut keys = Vec::with_capacity(row.len());
+        for (k, _) in row.iter() {
+            if !k.is_exact_instance_of::<PyString>() {
+                return Ok(false);
+            }
+            keys.push(k);
+        }
         let field_hashes = self.field_hashes.get_or_insert_with(|| {
             lookups
                 .iter()
@@ -500,12 +521,10 @@ impl<'py> FieldKeySkip<'py> {
         let Some(field_hashes) = field_hashes else {
             return Ok(false);
         };
-        let mut keys = Vec::with_capacity(row.len());
-        for (k, _) in row.iter() {
-            if !k.is_exact_instance_of::<PyString>() || field_hashes.contains(&k.hash()?) {
+        for k in &keys {
+            if field_hashes.contains(&k.hash()?) {
                 return Ok(false);
             }
-            keys.push(k);
         }
         self.passed = keys;
         Ok(true)
@@ -594,7 +613,7 @@ fn generate_insert<'py>(
     let mut is_fk: Vec<bool> = Vec::with_capacity(cols.len());
     let mut is_nullable: Vec<bool> = Vec::with_capacity(cols.len());
     let mut lookups: Vec<Vec<Lookup<'py>>> = Vec::with_capacity(cols.len());
-    let mut converters: Vec<Option<Bound<'py, PyAny>>> = Vec::with_capacity(cols.len());
+    let mut converters: Vec<ColumnConverter<'py>> = Vec::with_capacity(cols.len());
     let lookup = |key: Bound<'py, PyAny>| -> Lookup<'py> {
         Lookup {
             is_str: key.is_instance_of::<PyString>(),
@@ -604,17 +623,26 @@ fn generate_insert<'py>(
     for column in &cols {
         let name = column.getattr(intern!(py, "name"))?;
         let mut keys = vec![lookup(column.clone()), lookup(name.clone())];
-        let mut converter = None;
+        let mut converter = ColumnConverter::Context;
         let mut fk = false;
         let mut nullable = false;
-        if isa(column, &c.field)? {
+        let traits = node_traits(ctx, column)?;
+        if traits.field {
             let column_name = column.getattr(intern!(py, "column_name"))?;
-            if !name.eq(&column_name)? {
+            if !name.is(&column_name) && !name.eq(&column_name)? {
                 keys.push(lookup(column_name));
             }
             nullable = column.getattr(intern!(py, "null"))?.is_truthy()?;
-            fk = isa(column, &c.foreign_key_field)?;
-            converter = Some(column.getattr(intern!(py, "db_value"))?);
+            fk = traits.foreign_key_field;
+            converter = if convert::stock_db_value(column, c)? {
+                ColumnConverter::Stock {
+                    field: column.clone(),
+                    plan: std::cell::Cell::new(None),
+                    method: OnceCell::new(),
+                }
+            } else {
+                ColumnConverter::Method(column.getattr(intern!(py, "db_value"))?)
+            };
         }
         lookups.push(keys);
         converters.push(converter);
@@ -721,18 +749,6 @@ fn generate_insert<'py>(
         return Err(default_values_exception(ctx, "Error: no data to insert.")?);
     }
 
-    // Working out a plan costs about as much as one `db_value` call, so it
-    // only pays off over several rows.
-    let plan_rows = row_count > 1;
-    let mut column_converters = Vec::with_capacity(cols.len());
-    for (column, db_value) in cols.iter().zip(converters) {
-        let plan = match &db_value {
-            Some(_) if plan_rows => convert::plan(column, c)?,
-            _ => convert::Plan::Python,
-        };
-        column_converters.push(ColumnConverter { db_value, plan });
-    }
-
     // with ctx.scope_values(subquery=True):
     //     ctx.sql(CommaNodeList([EnclosedNodeList(values), ...]))
     ctx.with(Over::default().scope(SCOPE_VALUES).subquery(true), |ctx| {
@@ -740,7 +756,7 @@ fn generate_insert<'py>(
             let width = cols.len();
             for i in 0..row_count {
                 let row = &all_values[i * width..(i + 1) * width];
-                values_row(ctx, row, &column_converters)?;
+                values_row(ctx, row, &converters)?;
                 if i + 1 < row_count {
                     ctx.literal(", ");
                 }
@@ -773,16 +789,37 @@ fn values_row<'py>(
         for (i, cell) in row.iter().enumerate() {
             match cell {
                 Cell::Node(node) => ctx.sql(node)?,
-                Cell::Val(v) => {
-                    let conv = &converters[i];
-                    match &conv.db_value {
-                        Some(f) => match convert::apply(conv.plan, v, ctx.c) {
+                Cell::Val(v) => match &converters[i] {
+                    ColumnConverter::Context => ctx.value(v, Converter::Default, true)?,
+                    ColumnConverter::Method(f) => ctx.value(v, Converter::Fn(f), true)?,
+                    ColumnConverter::Stock {
+                        field,
+                        plan,
+                        method,
+                    } => {
+                        let plan = match plan.get() {
+                            Some(p) => p,
+                            None => {
+                                let p = convert::plan(field, ctx.c)?;
+                                plan.set(Some(p));
+                                p
+                            }
+                        };
+                        match convert::apply(plan, v, ctx.c) {
                             Some(same) => ctx.value(&same, Converter::NoConvert, true)?,
-                            None => ctx.value(v, Converter::Fn(f), true)?,
-                        },
-                        None => ctx.value(v, Converter::Default, true)?,
+                            None => {
+                                let f = match method.get() {
+                                    Some(f) => f,
+                                    None => {
+                                        let f = field.getattr(intern!(ctx.py, "db_value"))?;
+                                        method.get_or_init(|| f)
+                                    }
+                                };
+                                ctx.value(v, Converter::Fn(f), true)?
+                            }
+                        }
                     }
-                }
+                },
             }
             if i + 1 < n {
                 ctx.literal(", ");

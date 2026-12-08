@@ -649,3 +649,37 @@ def test_insert_rows_with_nodes_and_callable_defaults():
     assert rufee.Context(**SQLITE).sql(Thing.insert_many(rows())).query() == expected
     both(Thing.insert_many([("a", 1, None), ("b", 2, None)], fields=[Thing.name, Thing.n, Thing.at]))
 
+
+
+class HashCounting(peewee.CharField):
+    hashes = 0
+
+    def __hash__(self):
+        HashCounting.hashes += 1
+        return super().__hash__()
+
+
+def test_insert_hashes_a_field_no_more_often_than_peewee():
+    """Skipping lookups by field must not cost hashes of its own."""
+    db = peewee.SqliteDatabase(":memory:")
+
+    class Thing(peewee.Model):
+        a = HashCounting(null=True)
+        b = HashCounting(null=True)
+
+        class Meta:
+            database = db
+
+    for build in (
+        lambda: Thing.insert(a="x", b="y"),
+        lambda: Thing.insert({Thing.a: "x", Thing.b: "y"}),
+        lambda: Thing.insert_many([{Thing.a: "x", Thing.b: "y"}, {Thing.a: "z"}]),
+        lambda: Thing.insert_many([{"a": "x", "b": "y"}, {"a": "z", "b": "w"}, {"a": "v"}]),
+    ):
+        query = build()
+        HashCounting.hashes = 0
+        expected = peewee.Context(**SQLITE).sql(query).query()
+        by_peewee = HashCounting.hashes
+        HashCounting.hashes = 0
+        assert rufee.Context(**SQLITE).sql(query).query() == expected
+        assert HashCounting.hashes <= by_peewee

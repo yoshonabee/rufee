@@ -423,7 +423,7 @@ fn default_values<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult
 /// `Value(val, converter=column.db_value or None, unpack=False)`.
 enum Cell<'py> {
     Node(Bound<'py, PyAny>),
-    Val(Bound<'py, PyAny>, usize),
+    Val(Bound<'py, PyAny>),
 }
 
 /// How one VALUES cell is converted: `column.db_value` (with a plan that may
@@ -625,7 +625,10 @@ fn generate_insert<'py>(
     basic::enclosed_items(ctx, &cols)?;
     ctx.literal(" VALUES ");
 
-    let mut all_values: Vec<Vec<Cell<'py>>> = Vec::new();
+    // Every row holds one cell per column, so the rows are kept end to end in
+    // one list (peewee's `all_values`), without a list per row.
+    let mut all_values: Vec<Cell<'py>> = Vec::new();
+    let mut row_count = 0usize;
     let mut field_key_skip = FieldKeySkip::new();
     loop {
         let row = match first_row.take() {
@@ -645,7 +648,6 @@ fn generate_insert<'py>(
             Some(d) => field_key_skip.applies(d, &lookups)?,
             None => false,
         };
-        let mut values = Vec::with_capacity(cols.len());
         for (i, column) in cols.iter().enumerate() {
             // try: val = row[...] except (KeyError, IndexError): <defaults>
             let mut val: Option<Bound<'py, PyAny>> = None;
@@ -707,21 +709,21 @@ fn generate_insert<'py>(
             };
 
             if is_plain_scalar(&val) || !isa(&val, &c.node)? || (is_fk[i] && isa(&val, &c.model)?) {
-                values.push(Cell::Val(val, i));
+                all_values.push(Cell::Val(val));
             } else {
-                values.push(Cell::Node(val));
+                all_values.push(Cell::Node(val));
             }
         }
-        all_values.push(values);
+        row_count += 1;
     }
 
-    if all_values.is_empty() {
+    if row_count == 0 {
         return Err(default_values_exception(ctx, "Error: no data to insert.")?);
     }
 
     // Working out a plan costs about as much as one `db_value` call, so it
     // only pays off over several rows.
-    let plan_rows = all_values.len() > 1;
+    let plan_rows = row_count > 1;
     let mut column_converters = Vec::with_capacity(cols.len());
     for (column, db_value) in cols.iter().zip(converters) {
         let plan = match &db_value {
@@ -735,10 +737,11 @@ fn generate_insert<'py>(
     //     ctx.sql(CommaNodeList([EnclosedNodeList(values), ...]))
     ctx.with(Over::default().scope(SCOPE_VALUES).subquery(true), |ctx| {
         ctx.with(Over::default().parens(false), |ctx| {
-            let n = all_values.len();
-            for (i, row) in all_values.iter().enumerate() {
+            let width = cols.len();
+            for i in 0..row_count {
+                let row = &all_values[i * width..(i + 1) * width];
                 values_row(ctx, row, &column_converters)?;
-                if i + 1 < n {
+                if i + 1 < row_count {
                     ctx.literal(", ");
                 }
             }
@@ -770,8 +773,8 @@ fn values_row<'py>(
         for (i, cell) in row.iter().enumerate() {
             match cell {
                 Cell::Node(node) => ctx.sql(node)?,
-                Cell::Val(v, column) => {
-                    let conv = &converters[*column];
+                Cell::Val(v) => {
+                    let conv = &converters[i];
                     match &conv.db_value {
                         Some(f) => match convert::apply(conv.plan, v, ctx.c) {
                             Some(same) => ctx.value(&same, Converter::NoConvert, true)?,

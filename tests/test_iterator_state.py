@@ -392,3 +392,63 @@ def test_one_query_with_a_generator_rendered_by_many_threads(db, Row, mode):
     assert full[0][1] == ["a", 1, "b", 2, 0]
     assert case.expression_tuples is branches
     assert rufee.stats.errors == 0
+
+
+# --- many threads, each with its own one-shot input --------------------------
+
+
+class SubContext(rufee.Context):
+    """An application-level subclass that only adds to __init__."""
+
+    def __init__(self, **options):
+        super().__init__(**options)
+
+
+def _thread_queries(Row, thread_no, round_no, wrap):
+    km = {f"k{thread_no}-{round_no}-{i}": thread_no * 1000 + round_no * 10 + i for i in range(1 + round_no % 4)}
+    return [
+        Row.update(qty=Row.qty + Case(Row.name, wrap(km.items()), 0)).where(Row.name.in_(wrap(km))),
+        Row.select(Row.name, Case(None, wrap([(Row.name == k, v) for k, v in km.items()]), 0).alias("w"))
+        .where(Row.name.in_(wrap(km)))
+        .order_by(Case(Row.name, wrap(km.items())).desc()),
+    ]
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_threads_render_their_own_one_shot_queries(db, Row, mode):
+    # The usual shape in a threaded web server: every request builds fresh
+    # queries holding generators, and they render at the same time through the
+    # database's Context subclass. Shadow mode swaps stand-ins into each query
+    # under one process-wide lock; no render may see another one's input.
+    threads_n, rounds = 16, 40
+    db.context_class = SubContext
+    rufee.configure(mode="off")
+    expected = {
+        (t, r): [_outcome(db.get_sql_context, q) for q in _thread_queries(Row, t, r, list)]
+        for t in range(threads_n)
+        for r in range(rounds)
+    }
+    rufee.configure(mode=mode)
+    rufee.stats.reset()
+    got, errors = {}, []
+    barrier = threading.Barrier(threads_n)
+
+    def worker(t):
+        barrier.wait()
+        try:
+            for r in range(rounds):
+                got[(t, r)] = [_outcome(db.get_sql_context, q) for q in _thread_queries(Row, t, r, _gen)]
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(t,)) for t in range(threads_n)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert errors == []
+    assert got == expected
+    assert rufee.stats.errors == 0
+    assert rufee.stats.mismatch == 0
+    if mode == "shadow":
+        assert rufee.stats.shadow == threads_n * rounds * 2

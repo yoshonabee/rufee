@@ -310,6 +310,79 @@ def test_json_column_in_list_of_lists(db, Doc, mode):
     assert _rufee(db, query, mode) == expected
 
 
+# --- 6. Tuple(...).in_ / not_in: a collection of tuples ---------------------
+
+# Nested multi values render as ((?, ?), (?, ?)). A Tuple left side has no
+# converter, so a non-multi iterator stays one raw parameter (the form plain
+# peewee sends, broken or not), and an empty collection is folded to 0 = 1 / 1 = 1.
+TUPLE_RHS = {
+    "list": lambda: [("a", 1), ("b", 2)],
+    "tuple": lambda: (("a", 1), ("b", 2)),
+    "set": lambda: {("a", 1)},
+    "generator": lambda: (p for p in [("a", 1), ("b", 2)]),
+    "empty_list": list,
+    "empty_set": set,
+    "map": lambda: map(tuple, [("a", 1)]),
+    "dict_keys": lambda: {("a", 1): 0}.keys(),
+}
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("op", ["in_", "not_in"])
+@pytest.mark.parametrize("statement", ["select", "update", "delete"])
+@pytest.mark.parametrize("name", sorted(TUPLE_RHS))
+def test_tuple_in_collection_of_tuples(db, Doc, mode, op, statement, name):
+    def query():
+        cond = getattr(peewee.Tuple(Doc.name, Doc.qty), op)(TUPLE_RHS[name]())
+        if statement == "select":
+            return Doc.select(Doc.id).where(cond)
+        if statement == "update":
+            return Doc.update(qty=1).where(cond)
+        return Doc.delete().where(cond)
+
+    assert _rufee(db, query, mode) == _peewee(db, query)
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("name", ["map", "dict_keys"])
+def test_tuple_in_non_multi_iterable_reaches_driver_as_caller_object(db, Doc, mode, name):
+    rufee.configure(mode=mode)
+    rhs = TUPLE_RHS[name]()
+    _sql, params = db.get_sql_context().sql(Doc.select(Doc.id).where(peewee.Tuple(Doc.name, Doc.qty).in_(rhs))).query()
+    assert params == [rhs] and params[0] is rhs
+
+
+# --- 7. empty right-hand sides ----------------------------------------------
+
+# Only multi types are folded to a constant; a dict is not one, so {} renders
+# as a single parameter. Checked in every statement that takes a WHERE.
+EMPTY = {
+    "list": list,
+    "tuple": tuple,
+    "set": set,
+    "frozenset": frozenset,
+    "range": lambda: range(0),
+    "generator": lambda: (x for x in ()),
+    "dict": dict,
+}
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("op", ["in_", "not_in"])
+@pytest.mark.parametrize("statement", ["select", "update", "delete"])
+@pytest.mark.parametrize("name", sorted(EMPTY))
+def test_empty_right_hand_side(db, Doc, mode, op, statement, name):
+    def query():
+        cond = getattr(Doc.name, op)(EMPTY[name]())
+        if statement == "select":
+            return Doc.select(Doc.id).where(cond)
+        if statement == "update":
+            return Doc.update(qty=1).where(cond)
+        return Doc.delete().where(cond)
+
+    assert _rufee(db, query, mode) == _peewee(db, query)
+
+
 def test_stats_reset_between_cases():
     # _rufee asserts on per-query counters; conftest resets them per test.
     assert rufee.stats.snapshot() == {k: 0 for k in _context._COUNTERS}

@@ -2,7 +2,28 @@
 
 ## Unreleased
 
-Shadow mode renders with peewee first and replays one-shot input to Rust.
+- **Fix: emptiness of an `IN` operand follows peewee's `_is_rhs_empty`.** A
+  list, tuple, set or range is empty when it is falsy and a `Value` when it is
+  multi with no values; only other nodes (a sub-select) are rendered to find
+  out. Rust rendered a collection holding a node, or any `Value`, to check, so
+  `x IN (SQL(''),)` became `0 = 1` where peewee writes `x IN ()`, and the
+  operand's values went through the column's `db_value` twice.
+- **Faster renders, same output.** Bulk inserts no longer call `Field.__hash__`
+  per cell when a row is a plain dict with `str` keys (a lookup by field is
+  skipped only when no key shares its hash), and a column whose field uses
+  peewee's own `db_value` / `adapt` returns values those would hand back
+  unchanged (`str` into `CharField`, `int` into `IntegerField`, `None`, ...)
+  without calling them. A field that overrides either method, on its class or
+  instance, is called as before. `model._meta.table` is read from `_table`
+  when the metadata class keeps peewee's property; the settings dict is no
+  longer copied per render and its keys are interned. `scripts/bench.py`:
+  `insert_many` of 100 rows 167 → 68 µs, join select 10.9 → 8.7 µs, delete
+  4.0 → 3.3 µs.
+
+## 0.2.4
+
+Shadow mode renders with peewee first and replays one-shot input to Rust; in
+`rust` mode, a fallback gives peewee back the one-shot input Rust had read.
 **Upgrade before running shadow mode**: up to 0.2.3, shadow mode could break
 queries that hold a generator or other iterator. `rust` and `off` modes were
 not affected by that bug.
@@ -73,23 +94,9 @@ not affected by that bug.
   on sqlite and MySQL: 13,555 and 13,972 queries compared, 0 mismatches. On
   postgres, parameters wrapped in psycopg adapters without `__eq__` (`Json`,
   `Binary`) still compare unequal when identical.
-- **Fix: emptiness of an `IN` operand follows peewee's `_is_rhs_empty`.** A
-  list, tuple, set or range is empty when it is falsy and a `Value` when it is
-  multi with no values; only other nodes (a sub-select) are rendered to find
-  out. Rust rendered a collection holding a node, or any `Value`, to check, so
-  `x IN (SQL(''),)` became `0 = 1` where peewee writes `x IN ()`, and the
-  operand's values went through the column's `db_value` twice.
-- **Faster renders, same output.** Bulk inserts no longer call `Field.__hash__`
-  per cell when a row is a plain dict with `str` keys (a lookup by field is
-  skipped only when no key shares its hash), and a column whose field uses
-  peewee's own `db_value` / `adapt` returns values those would hand back
-  unchanged (`str` into `CharField`, `int` into `IntegerField`, `None`, ...)
-  without calling them. A field that overrides either method, on its class or
-  instance, is called as before. `model._meta.table` is read from `_table`
-  when the metadata class keeps peewee's property; the settings dict is no
-  longer copied per render and its keys are interned. `scripts/bench.py`:
-  `insert_many` of 100 rows 167 → 68 µs, join select 10.9 → 8.7 µs, delete
-  4.0 → 3.3 µs.
+- New tests compare executed Model API calls (`get_or_create`, `save`,
+  `bulk_update`, model instances as values, `prefetch`, ...) and further render
+  shapes with plain peewee. No renderer change.
 
 ## 0.2.3
 

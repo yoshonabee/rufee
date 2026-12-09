@@ -20,6 +20,7 @@ def _reset_rufee(monkeypatch):
     monkeypatch.setattr(_context._config, "mode", _context.MODE_RUST)
     monkeypatch.setattr(_context._config, "fallback", True)
     monkeypatch.setattr(_context._config, "log_sql", True)
+    monkeypatch.setattr(_context._config, "stats", True)
     monkeypatch.setattr(_context._config, "version_ok", True)
     rufee.stats.reset()
     yield

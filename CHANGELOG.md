@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **`RUFEE_STATS=0` / `rufee.configure(stats=False)` turns off the counters of
+  the Rust path.** A query rendered by Rust in `rust` mode is then neither
+  timed nor counted: no two clock reads, no lock, and `stats.rust` /
+  `stats.rust_ns` stay where they are. That is about 0.3 µs a query, a tenth of
+  a small render. Fallbacks, errors, rejected queries and everything in shadow
+  mode are counted as before. The default is unchanged.
 - **Fix: emptiness of an `IN` operand follows peewee's `_is_rhs_empty`.** A
   list, tuple, set or range is empty when it is falsy and a `Value` when it is
   multi with no values; only other nodes (a sub-select) are rendered to find

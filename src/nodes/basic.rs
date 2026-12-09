@@ -4,8 +4,10 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyFrozenSet, PyList, PySet, PyTuple};
 
-use crate::classes::{isa, SCOPE_COLUMN, SCOPE_SOURCE, SCOPE_VALUES};
-use crate::ctx::{Converter, Ctx, Over};
+use crate::classes::{is_node, is_plain_scalar, isa, SCOPE_COLUMN, SCOPE_SOURCE, SCOPE_VALUES};
+use crate::convert;
+use crate::ctx::{Conv, Converter, Ctx, Over};
+use crate::nodes::node_traits;
 
 /// `Value(value, converter, unpack=True)` rendered without building the node:
 /// multi-part values become `EnclosedNodeList`, scalars go to `ctx.value()`.
@@ -32,7 +34,7 @@ pub fn value_of<'py>(
         return ctx.with(Over::default().parens(true), |ctx| {
             let n = items.len();
             for (i, item) in items.iter().enumerate() {
-                if isa(item, &ctx.c.node)? {
+                if is_node(item, ctx.c)? {
                     ctx.sql(item)?;
                 } else {
                     // Value(item, self.converter): nested Values are not unpacked again
@@ -62,6 +64,9 @@ fn reborrow<'a, 'py>(c: &Converter<'a, 'py>) -> Converter<'a, 'py> {
 /// Other iterators (`map`, `zip`, `iter(...)`) are not multi: peewee passes
 /// them through as a single parameter.
 pub fn is_multi(ctx: &Ctx<'_>, v: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if is_plain_scalar(v) {
+        return Ok(false);
+    }
     Ok(v.is_instance_of::<PyList>()
         || v.is_instance_of::<PyTuple>()
         || v.is_instance_of::<PySet>()
@@ -104,7 +109,17 @@ pub fn value_literals<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyRe
 // quote char doubled into the quote pair) and wrapped at render time.
 pub fn entity<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
     let py = ctx.py;
-    for (i, part) in node.getattr(intern!(py, "_path"))?.try_iter()?.enumerate() {
+    let path = node.getattr(intern!(py, "_path"))?;
+    if let Ok(tuple) = path.cast_exact::<PyTuple>() {
+        for (i, part) in tuple.iter().enumerate() {
+            if i > 0 {
+                ctx.sql.push('.');
+            }
+            ctx.quoted_part(part.cast::<pyo3::types::PyString>()?.to_str()?);
+        }
+        return Ok(());
+    }
+    for (i, part) in path.try_iter()?.enumerate() {
         if i > 0 {
             ctx.sql.push('.');
         }
@@ -116,8 +131,8 @@ pub fn entity<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()>
 // SQL.__sql__
 pub fn sql<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
     let py = ctx.py;
-    let s: String = node.getattr(intern!(py, "sql"))?.extract()?;
-    ctx.literal(&s);
+    let s = node.getattr(intern!(py, "sql"))?;
+    ctx.literal(s.extract::<&str>()?);
     let params = node.getattr(intern!(py, "params"))?;
     if params.is_truthy()? {
         // `for param in self.params`
@@ -131,28 +146,30 @@ pub fn sql<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
 // Column.__sql__
 pub fn column<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
     let py = ctx.py;
-    let name: String = node.getattr(intern!(py, "name"))?.extract()?;
+    let name = node.getattr(intern!(py, "name"))?;
+    let name: &str = name.extract()?;
     if ctx.scope() == SCOPE_VALUES {
-        return ctx.entity(&[&name]);
+        return ctx.entity(&[name]);
     }
     let source = node.getattr(intern!(py, "source"))?;
     ctx.with(Over::default().scope(SCOPE_COLUMN), |ctx| {
         ctx.sql(&source)?;
         ctx.literal(".");
-        ctx.entity(&[&name])
+        ctx.entity(&[name])
     })
 }
 
 // Alias.__sql__
 pub fn alias<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
     let py = ctx.py;
-    let a: String = node.getattr(intern!(py, "_alias"))?.extract()?;
+    let a = node.getattr(intern!(py, "_alias"))?;
+    let a: &str = a.extract()?;
     if ctx.scope() == SCOPE_SOURCE {
         let inner = node.getattr(intern!(py, "node"))?;
         ctx.sql(&inner)?;
         ctx.literal(" AS ");
     }
-    ctx.entity(&[&a])
+    ctx.entity(&[a])
 }
 
 // BindTo.__sql__
@@ -173,23 +190,25 @@ pub fn negated<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()
 // BitwiseNegated.__sql__
 pub fn bitwise_negated<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
     let py = ctx.py;
-    let op: String = node.getattr(intern!(py, "op"))?.extract()?;
+    let op = node.getattr(intern!(py, "op"))?;
+    op.extract::<&str>()?;
     let op_sql = map_operation(ctx, &op)?;
-    ctx.literal(&op_sql);
+    ctx.literal(op_sql.extract::<&str>()?);
     let inner = node.getattr(intern!(py, "node"))?;
     ctx.sql(&inner)
 }
 
-/// `ctx.state.operations.get(op, op)` when the dialect maps operators.
-pub fn map_operation(ctx: &Ctx<'_>, op: &str) -> PyResult<String> {
+/// `ctx.state.operations.get(op, op)` when the dialect maps operators: the
+/// mapped operator, or `op` itself. `op` is a `str`.
+pub fn map_operation<'py>(ctx: &Ctx<'py>, op: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     if let Some(ops) = &ctx.dialect.operations {
         if let Some(v) = ops.bind(ctx.py).get_item(op)? {
             if !v.is_none() {
-                return v.extract();
+                return Ok(v);
             }
         }
     }
-    Ok(op.to_string())
+    Ok(op.clone())
 }
 
 // Cast.__sql__
@@ -221,8 +240,9 @@ pub fn ordering<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<(
     if collation.is_truthy()? {
         ctx.literal(&format!(" COLLATE {}", collation.extract::<String>()?));
     }
-    let direction: String = node.getattr(intern!(py, "direction"))?.extract()?;
-    ctx.literal(&format!(" {}", direction));
+    let direction = node.getattr(intern!(py, "direction"))?;
+    ctx.literal(" ");
+    ctx.literal(direction.extract::<&str>()?);
     if has_nulls && nulls_ordering {
         ctx.literal(&format!(" NULLS {}", nulls.extract::<String>()?));
     }
@@ -252,7 +272,8 @@ pub fn expression<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult
     let py = ctx.py;
     let c = ctx.c;
     let lhs = node.getattr(intern!(py, "lhs"))?;
-    let op: String = node.getattr(intern!(py, "op"))?.extract()?;
+    let op_obj = node.getattr(intern!(py, "op"))?;
+    let op: &str = op_obj.extract()?;
     let rhs = node.getattr(intern!(py, "rhs"))?;
     let flat = node.getattr(intern!(py, "flat"))?.is_truthy()?;
 
@@ -260,22 +281,34 @@ pub fn expression<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult
 
     // Unwrap the lhs to find a Field and pick its converter.
     let mut inner = lhs.clone();
-    if isa(&lhs, &c.wrapped_node)? {
+    let mut traits = node_traits(ctx, &lhs)?;
+    if traits.wrapped_node {
         inner = lhs.call_method0("unwrap")?;
+        traits = node_traits(ctx, &inner)?;
     }
     let raw_coerce = lhs
         .getattr(intern!(py, "_coerce"))
         .map(|v| v.is_truthy().unwrap_or(true))
         .unwrap_or(true);
-    if isa(&inner, &c.field)? && raw_coerce {
+    if traits.field && raw_coerce {
+        // `converter = node.db_value`
+        let converter = if convert::stock_db_value(&inner, c)? {
+            Conv::Field {
+                field: inner.unbind(),
+                plan: None,
+            }
+        } else {
+            Conv::Callable(inner.getattr(intern!(py, "db_value"))?.unbind())
+        };
         over = over
-            .converter(Some(inner.getattr(intern!(py, "db_value"))?.unbind()))
-            .is_fk_expr(isa(&inner, &c.foreign_key_field)?);
+            .converter(converter)
+            .is_fk_expr(traits.foreign_key_field);
     } else {
-        over = over.converter(None);
+        over = over.converter(Conv::None);
     }
 
-    let op_sql = map_operation(ctx, &op)?;
+    let op_sql = map_operation(ctx, &op_obj)?;
+    let op_sql: &str = op_sql.extract()?;
     let op_in = op == "IN" || op == "NOT IN";
 
     ctx.with(over, |ctx| {
@@ -284,7 +317,9 @@ pub fn expression<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult
             return Ok(());
         }
         ctx.sql(&lhs)?;
-        ctx.literal(&format!(" {} ", op_sql));
+        ctx.literal(" ");
+        ctx.literal(op_sql);
+        ctx.literal(" ");
         if rhs.is_none() && (op == "IS" || op == "IS NOT") {
             ctx.literal("NULL");
             return Ok(());
@@ -293,30 +328,25 @@ pub fn expression<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult
     })
 }
 
-/// `ctx.as_new().parse(rhs)[0] == '()'`
+/// `Expression._is_rhs_empty(rhs, ctx)`:
 ///
-/// Fast path: a plain Python collection whose items are all non-Node values
-/// renders as one placeholder per item, so it is empty iff it has no items.
-/// That avoids rendering (and converting) every IN value twice.
+/// ```text
+/// if isinstance(rhs, multi_types): return not bool(rhs)
+/// elif isinstance(rhs, Value): return rhs.multi and not rhs.values
+/// else: return ctx.as_new().parse(rhs)[0] == '()'
+/// ```
+///
+/// Only the last case renders anything. A collection or a `Value` is decided
+/// without rendering (or converting) its items, so neither is read twice; a
+/// generator is always truthy, so it is not consumed here either.
 fn rhs_renders_empty<'py>(ctx: &Ctx<'py>, rhs: &Bound<'py, PyAny>) -> PyResult<bool> {
-    if isa(rhs, &ctx.c.generator)? {
-        // `not bool(rhs)`: a generator is always truthy, and counting its
-        // items here would consume them before the real render.
-        return Ok(false);
-    }
     if is_multi(ctx, rhs)? {
-        let mut n = 0usize;
-        let mut plain = true;
-        for item in rhs.try_iter()? {
-            n += 1;
-            if isa(&item?, &ctx.c.node)? {
-                plain = false;
-                break;
-            }
-        }
-        if plain {
-            return Ok(n == 0);
-        }
+        return Ok(!rhs.is_truthy()?);
+    }
+    if isa(rhs, &ctx.c.value)? {
+        let py = ctx.py;
+        return Ok(rhs.getattr(intern!(py, "multi"))?.is_truthy()?
+            && !rhs.getattr(intern!(py, "values"))?.is_truthy()?);
     }
     let mut probe = ctx.as_new()?;
     probe.sql(rhs)?;
@@ -327,10 +357,11 @@ fn rhs_renders_empty<'py>(ctx: &Ctx<'py>, rhs: &Bound<'py, PyAny>) -> PyResult<b
 pub fn node_list<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
     let py = ctx.py;
     let nodes = node.getattr(intern!(py, "nodes"))?;
-    let glue: String = node.getattr(intern!(py, "glue"))?.extract()?;
+    let glue = node.getattr(intern!(py, "glue"))?;
+    let glue: &str = glue.extract()?;
     let parens = node.getattr(intern!(py, "parens"))?.is_truthy()?;
     let items = ctx.seq_input(&nodes)?;
-    render_list(ctx, &items, &glue, parens)
+    render_list(ctx, &items, glue, parens)
 }
 
 pub fn render_list<'py>(
@@ -378,7 +409,10 @@ pub fn lone_flat_expression<'py>(
     items: &[Bound<'py, PyAny>],
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     let [item] = items else { return Ok(None) };
-    if !isa(item, &ctx.c.expression)? || item.getattr(intern!(ctx.py, "flat"))?.is_truthy()? {
+    if is_plain_scalar(item)
+        || !isa(item, &ctx.c.expression)?
+        || item.getattr(intern!(ctx.py, "flat"))?.is_truthy()?
+    {
         return Ok(None);
     }
     let clone = item.call_method0(intern!(ctx.py, "clone"))?;

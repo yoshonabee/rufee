@@ -11,14 +11,19 @@
 //! `conflict_statement` / `conflict_update` / `default_values_insert`) are
 //! called in Python.
 
+use std::cell::OnceCell;
+
 use pyo3::exceptions::{PyIndexError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySet, PyString, PyTuple};
 
-use crate::classes::{isa, SCOPE_NORMAL, SCOPE_SOURCE, SCOPE_VALUES};
+use crate::classes::{
+    is_mapping, is_node, is_plain_scalar, isa, SCOPE_NORMAL, SCOPE_SOURCE, SCOPE_VALUES,
+};
+use crate::convert;
 use crate::ctx::{Converter, Ctx, Over};
-use crate::nodes::{basic, query};
+use crate::nodes::{basic, node_traits, query};
 
 /// `_WriteQuery.__sql__`: `Query.__sql__` (the WITH clause) followed by
 /// `_set_table_alias`, which pins the target table's alias to its own name so
@@ -29,13 +34,11 @@ fn write_query_prelude<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyR
     // `_ModelWriteQueryHelper._set_table_alias` uses `self.model._meta.table`;
     // the plain `_WriteQuery` version uses `self.table` (a `Table`).
     let table = if isa(node, &ctx.c.model_write_query_helper)? {
-        node.getattr(intern!(py, "model"))?
-            .getattr(intern!(py, "_meta"))?
-            .getattr(intern!(py, "table"))?
+        ctx.model_table(&node.getattr(intern!(py, "model"))?)?
     } else {
         node.getattr(intern!(py, "table"))?
     };
-    let name: String = table.getattr(intern!(py, "__name__"))?.extract()?;
+    let name = table.getattr(intern!(py, "__name__"))?;
     ctx.aliases.set(&table, &name)
 }
 
@@ -231,7 +234,7 @@ fn update_value<'py>(
 ) -> PyResult<()> {
     let py = ctx.py;
     let c = ctx.c;
-    if !isa(v, &c.node)? {
+    if !is_node(v, c)? {
         if isa(k, &c.field)? {
             let db_value = k.getattr(intern!(py, "db_value"))?;
             return ctx.value(v, Converter::Fn(&db_value), true);
@@ -325,7 +328,7 @@ pub fn insert<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()>
         let columns = node.getattr(intern!(py, "_columns"))?;
         // peewee 4 derives `_query_type` from `_insert` / `_columns` (a
         // read-only property), so there is nothing to record here.
-        if isa(&insert_data, &c.mapping)? && !columns.is_truthy()? {
+        if is_mapping(&insert_data, c)? && !columns.is_truthy()? {
             match simple_insert(ctx, node, &insert_data, &columns) {
                 Ok(()) => {}
                 Err(e) => {
@@ -418,11 +421,114 @@ fn default_values<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult
 }
 
 /// One cell of a VALUES row after `_generate_insert`'s normalisation: either a
-/// node rendered as-is, or a plain value wrapped as
+/// node rendered as-is, or a plain value of column `i` wrapped as
 /// `Value(val, converter=column.db_value or None, unpack=False)`.
 enum Cell<'py> {
     Node(Bound<'py, PyAny>),
-    Val(Bound<'py, PyAny>, Option<Bound<'py, PyAny>>),
+    Val(Bound<'py, PyAny>),
+}
+
+/// How the plain values of one column are converted
+/// (`converters[column] = column.db_value`).
+enum ColumnConverter<'py> {
+    /// Not a `Field`: the context's converter applies.
+    Context,
+    /// `column.db_value`, read when the columns were resolved.
+    Method(Bound<'py, PyAny>),
+    /// A field whose class uses one of peewee's own `db_value` functions
+    /// (`convert::stock_db_value`). The plan, made for the first cell,
+    /// answers the values peewee would return unchanged; the bound method is
+    /// only built for a value that needs the call.
+    Stock {
+        field: Bound<'py, PyAny>,
+        plan: std::cell::Cell<Option<convert::Plan>>,
+        method: OnceCell<Bound<'py, PyAny>>,
+    },
+}
+
+/// A lookup key of an insert row (`column`, `column.name`,
+/// `column.column_name`).
+struct Lookup<'py> {
+    key: Bound<'py, PyAny>,
+    /// A `str` key is always looked up: that is cheap.
+    is_str: bool,
+}
+
+/// Decides, per insert row, whether the lookups by a key that is not a `str`
+/// (a `Field`, whose `__hash__` runs in Python) can be skipped.
+///
+/// A dict lookup only compares keys whose hash equals the hash of the key
+/// looked up. So when a row is an exact dict whose keys are all exact `str`,
+/// and none of them has the hash of a field, no field can be found in it and
+/// those lookups (one `__hash__` call per cell) are misses without being
+/// made. When a hash does collide, or a key is anything but a `str`, or a
+/// field cannot be hashed, every lookup of the row is made as usual, so the
+/// result and any error are peewee's.
+struct FieldKeySkip<'py> {
+    /// `hash(key)` of every lookup key that is not a `str`, computed once,
+    /// for the first row that can use it; `None` when one of them raised.
+    field_hashes: Option<Option<Vec<isize>>>,
+    /// The keys of the last row that passed, in dict order. Rows of a bulk
+    /// insert usually share their key objects (interned names), and then a
+    /// row passes by comparing pointers. Holding the keys keeps their
+    /// addresses from being reused.
+    passed: Vec<Bound<'py, PyAny>>,
+}
+
+impl<'py> FieldKeySkip<'py> {
+    fn new() -> Self {
+        FieldKeySkip {
+            field_hashes: None,
+            passed: Vec::new(),
+        }
+    }
+
+    /// Whether no non-`str` lookup key can be in `row`.
+    fn applies(
+        &mut self,
+        row: &Bound<'py, PyDict>,
+        lookups: &[Vec<Lookup<'py>>],
+    ) -> PyResult<bool> {
+        let mut same = row.len() == self.passed.len();
+        if same {
+            for ((k, _), seen) in row.iter().zip(&self.passed) {
+                if !k.is(seen) {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
+                return Ok(true);
+            }
+        }
+        // Only a row with nothing but `str` keys can use the field hashes: a
+        // row keyed by fields is looked up as usual, without hashing them here.
+        let mut keys = Vec::with_capacity(row.len());
+        for (k, _) in row.iter() {
+            if !k.is_exact_instance_of::<PyString>() {
+                return Ok(false);
+            }
+            keys.push(k);
+        }
+        let field_hashes = self.field_hashes.get_or_insert_with(|| {
+            lookups
+                .iter()
+                .flatten()
+                .filter(|l| !l.is_str)
+                .map(|l| l.key.hash().ok())
+                .collect()
+        });
+        let Some(field_hashes) = field_hashes else {
+            return Ok(false);
+        };
+        for k in &keys {
+            if field_hashes.contains(&k.hash()?) {
+                return Ok(false);
+            }
+        }
+        self.passed = keys;
+        Ok(true)
+    }
 }
 
 /// `Insert._generate_insert(insert, ctx)`. `rows` is `iter(insert)`.
@@ -454,7 +560,7 @@ fn generate_insert<'py>(
             Some(r) => r?,
             None => return Err(default_values_exception(ctx, "Error: no rows to insert.")?),
         };
-        let cols = if !isa(&row, &c.mapping)? {
+        let cols = if !is_mapping(&row, c)? {
             let default_columns = node.call_method0(intern!(py, "get_default_columns"))?;
             if default_columns.is_none() {
                 return Err(PyValueError::new_err("Bulk insert must specify columns."));
@@ -506,22 +612,37 @@ fn generate_insert<'py>(
     // membership by index is equivalent since columns are distinct objects).
     let mut is_fk: Vec<bool> = Vec::with_capacity(cols.len());
     let mut is_nullable: Vec<bool> = Vec::with_capacity(cols.len());
-    let mut lookups: Vec<Vec<Bound<'py, PyAny>>> = Vec::with_capacity(cols.len());
-    let mut converters: Vec<Option<Bound<'py, PyAny>>> = Vec::with_capacity(cols.len());
+    let mut lookups: Vec<Vec<Lookup<'py>>> = Vec::with_capacity(cols.len());
+    let mut converters: Vec<ColumnConverter<'py>> = Vec::with_capacity(cols.len());
+    let lookup = |key: Bound<'py, PyAny>| -> Lookup<'py> {
+        Lookup {
+            is_str: key.is_instance_of::<PyString>(),
+            key,
+        }
+    };
     for column in &cols {
         let name = column.getattr(intern!(py, "name"))?;
-        let mut keys = vec![column.clone(), name.clone()];
-        let mut converter = None;
+        let mut keys = vec![lookup(column.clone()), lookup(name.clone())];
+        let mut converter = ColumnConverter::Context;
         let mut fk = false;
         let mut nullable = false;
-        if isa(column, &c.field)? {
+        let traits = node_traits(ctx, column)?;
+        if traits.field {
             let column_name = column.getattr(intern!(py, "column_name"))?;
-            if !name.eq(&column_name)? {
-                keys.push(column_name);
+            if !name.is(&column_name) && !name.eq(&column_name)? {
+                keys.push(lookup(column_name));
             }
             nullable = column.getattr(intern!(py, "null"))?.is_truthy()?;
-            fk = isa(column, &c.foreign_key_field)?;
-            converter = Some(column.getattr(intern!(py, "db_value"))?);
+            fk = traits.foreign_key_field;
+            converter = if convert::stock_db_value(column, c)? {
+                ColumnConverter::Stock {
+                    field: column.clone(),
+                    plan: std::cell::Cell::new(None),
+                    method: OnceCell::new(),
+                }
+            } else {
+                ColumnConverter::Method(column.getattr(intern!(py, "db_value"))?)
+            };
         }
         lookups.push(keys);
         converters.push(converter);
@@ -532,7 +653,11 @@ fn generate_insert<'py>(
     basic::enclosed_items(ctx, &cols)?;
     ctx.literal(" VALUES ");
 
-    let mut all_values: Vec<Vec<Cell<'py>>> = Vec::new();
+    // Every row holds one cell per column, so the rows are kept end to end in
+    // one list (peewee's `all_values`), without a list per row.
+    let mut all_values: Vec<Cell<'py>> = Vec::new();
+    let mut row_count = 0usize;
+    let mut field_key_skip = FieldKeySkip::new();
     loop {
         let row = match first_row.take() {
             Some(r) => r,
@@ -541,13 +666,16 @@ fn generate_insert<'py>(
                 None => break,
             },
         };
-        let is_dict = isa(&row, &c.mapping)?;
+        let is_dict = is_mapping(&row, c)?;
         let exact_dict = if row.is_exact_instance_of::<PyDict>() {
             Some(row.cast::<PyDict>()?)
         } else {
             None
         };
-        let mut values = Vec::with_capacity(cols.len());
+        let skip_field_keys = match exact_dict {
+            Some(d) => field_key_skip.applies(d, &lookups)?,
+            None => false,
+        };
         for (i, column) in cols.iter().enumerate() {
             // try: val = row[...] except (KeyError, IndexError): <defaults>
             let mut val: Option<Bound<'py, PyAny>> = None;
@@ -556,7 +684,10 @@ fn generate_insert<'py>(
                 // KeyError. Same semantics as row[lookup] for an exact dict
                 // (no __missing__), a fraction of the cost.
                 for lookup in &lookups[i] {
-                    if let Some(v) = d.get_item(lookup)? {
+                    if skip_field_keys && !lookup.is_str {
+                        continue; // no key shares its hash: a miss
+                    }
+                    if let Some(v) = d.get_item(&lookup.key)? {
                         val = Some(v);
                         break;
                     }
@@ -565,7 +696,7 @@ fn generate_insert<'py>(
                 // Try each possible key (column, field name, column name);
                 // a KeyError moves on to the next one.
                 for lookup in &lookups[i] {
-                    match row.get_item(lookup) {
+                    match row.get_item(&lookup.key) {
                         Ok(v) => {
                             val = Some(v);
                             break;
@@ -605,16 +736,16 @@ fn generate_insert<'py>(
                 }
             };
 
-            if !isa(&val, &c.node)? || (is_fk[i] && isa(&val, &c.model)?) {
-                values.push(Cell::Val(val, converters[i].clone()));
+            if is_plain_scalar(&val) || !isa(&val, &c.node)? || (is_fk[i] && isa(&val, &c.model)?) {
+                all_values.push(Cell::Val(val));
             } else {
-                values.push(Cell::Node(val));
+                all_values.push(Cell::Node(val));
             }
         }
-        all_values.push(values);
+        row_count += 1;
     }
 
-    if all_values.is_empty() {
+    if row_count == 0 {
         return Err(default_values_exception(ctx, "Error: no data to insert.")?);
     }
 
@@ -622,10 +753,11 @@ fn generate_insert<'py>(
     //     ctx.sql(CommaNodeList([EnclosedNodeList(values), ...]))
     ctx.with(Over::default().scope(SCOPE_VALUES).subquery(true), |ctx| {
         ctx.with(Over::default().parens(false), |ctx| {
-            let n = all_values.len();
-            for (i, row) in all_values.iter().enumerate() {
-                values_row(ctx, row)?;
-                if i + 1 < n {
+            let width = cols.len();
+            for i in 0..row_count {
+                let row = &all_values[i * width..(i + 1) * width];
+                values_row(ctx, row, &converters)?;
+                if i + 1 < row_count {
                     ctx.literal(", ");
                 }
             }
@@ -636,7 +768,11 @@ fn generate_insert<'py>(
 
 /// `EnclosedNodeList(values)` for one VALUES row, including its single
 /// non-flat Expression special case (rendered flat to avoid `((...))`).
-fn values_row<'py>(ctx: &mut Ctx<'py>, row: &[Cell<'py>]) -> PyResult<()> {
+fn values_row<'py>(
+    ctx: &mut Ctx<'py>,
+    row: &[Cell<'py>],
+    converters: &[ColumnConverter<'py>],
+) -> PyResult<()> {
     if row.is_empty() {
         ctx.literal("()");
         return Ok(());
@@ -653,8 +789,37 @@ fn values_row<'py>(ctx: &mut Ctx<'py>, row: &[Cell<'py>]) -> PyResult<()> {
         for (i, cell) in row.iter().enumerate() {
             match cell {
                 Cell::Node(node) => ctx.sql(node)?,
-                Cell::Val(v, Some(conv)) => ctx.value(v, Converter::Fn(conv), true)?,
-                Cell::Val(v, None) => ctx.value(v, Converter::Default, true)?,
+                Cell::Val(v) => match &converters[i] {
+                    ColumnConverter::Context => ctx.value(v, Converter::Default, true)?,
+                    ColumnConverter::Method(f) => ctx.value(v, Converter::Fn(f), true)?,
+                    ColumnConverter::Stock {
+                        field,
+                        plan,
+                        method,
+                    } => {
+                        let plan = match plan.get() {
+                            Some(p) => p,
+                            None => {
+                                let p = convert::plan(field, ctx.c)?;
+                                plan.set(Some(p));
+                                p
+                            }
+                        };
+                        match convert::apply(plan, v, ctx.c) {
+                            Some(same) => ctx.value(&same, Converter::NoConvert, true)?,
+                            None => {
+                                let f = match method.get() {
+                                    Some(f) => f,
+                                    None => {
+                                        let f = field.getattr(intern!(ctx.py, "db_value"))?;
+                                        method.get_or_init(|| f)
+                                    }
+                                };
+                                ctx.value(v, Converter::Fn(f), true)?
+                            }
+                        }
+                    }
+                },
             }
             if i + 1 < n {
                 ctx.literal(", ");

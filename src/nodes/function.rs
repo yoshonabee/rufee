@@ -11,8 +11,9 @@ use crate::nodes::basic;
 // Function.__sql__
 pub fn function<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
     let py = ctx.py;
-    let name: String = node.getattr(intern!(py, "name"))?.extract()?;
-    ctx.literal(&name);
+    let name = node.getattr(intern!(py, "name"))?;
+    let name: &str = name.extract()?;
+    ctx.literal(name);
 
     // `len(self.arguments)`; `args[0]` when there is exactly one (the bare
     // subquery check, which refuses a set); then `for arg in args`.
@@ -103,7 +104,7 @@ fn function_args<'py>(
 
 /// One function argument: `arg if isinstance(arg, Node) else Value(arg, False)`.
 fn function_arg<'py>(ctx: &mut Ctx<'py>, arg: &Bound<'py, PyAny>) -> PyResult<()> {
-    if isa(arg, &ctx.c.node)? {
+    if crate::classes::is_node(arg, ctx.c)? {
         ctx.sql(arg)
     } else {
         basic::value_of(ctx, arg, Converter::NoConvert, true)

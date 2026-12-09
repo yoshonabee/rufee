@@ -670,8 +670,15 @@ class Context(_PeeweeContext):
             self._fallback(query, exc, rust_error=True)
             _log_renderer_error(query, exc)
             return self
-        stats._add(rust=1, rust_ns=rust_ns)
-        return self._emit(result)
+        # `stats._add(rust=1, rust_ns=rust_ns)`, spelled out like `_emit` below:
+        # this runs for every query, and the generic helpers cost about as much
+        # as rendering a small one.
+        with stats._lock:
+            stats.rust += 1
+            stats.rust_ns += rust_ns
+        self._sql.append(result[0])
+        self._values.extend(result[1])
+        return self
 
     def _render_shadow(self, query):
         """Render with peewee, whose result is executed, then compare Rust's.

@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased
+
+- **Fix: emptiness of an `IN` operand follows peewee's `_is_rhs_empty`.** A
+  list, tuple, set or range is empty when it is falsy and a `Value` when it is
+  multi with no values; only other nodes (a sub-select) are rendered to find
+  out. Rust rendered a collection holding a node, or any `Value`, to check, so
+  `x IN (SQL(''),)` became `0 = 1` where peewee writes `x IN ()`, and the
+  operand's values went through the column's `db_value` twice.
+- **Faster renders, same output.** A render no longer makes Python calls whose
+  result is already known:
+  - *Conversions.* A column whose field uses peewee's own `db_value` / `adapt`
+    returns the values those would hand back unchanged (`str` into
+    `CharField`, `int` into `IntegerField`, `None`, ...) without calling them,
+    for insert cells and for values compared with a field in `WHERE` / `SET`.
+    A field that overrides either method, on its class or instance, is called
+    as before, and as often as peewee calls it.
+  - *Type checks.* A value of type exactly `str`, `int`, `float`, `bool`,
+    `bytes` or `None` is recognised by its type, where the renderer asked
+    `isinstance(value, Node)` and the like for every value.
+  - *Insert rows.* Bulk inserts no longer call `Field.__hash__` per cell when a
+    row is a plain dict with `str` keys (a lookup by field is skipped only
+    when no key shares a field's hash); rows that share their key objects are
+    checked by comparing pointers.
+  - *Per query.* `model._meta.table` is read once per model and render, and
+    from `_table` when the metadata class keeps peewee's property; a table's
+    own alias is applied at its first reference; names, operators and
+    aliases are written without being copied; the settings dict is no longer
+    copied and its keys are interned; the scope stack and the alias tables of
+    a query no longer allocate.
+
+  `scripts/bench.py`, rufee 0.2.4 → this version (µs per render, and the
+  ratio to peewee): join select 9.8 → 4.5 (8.1x → 17.6x), simple select
+  7.0 → 3.3, count 4.8 → 2.6, insert 7.1 → 4.9, `insert_many` of 100 rows
+  184 → 42 (6.6x → 29.0x), update 5.8 → 3.5, delete 4.4 → 2.4 (3.7x → 6.7x).
+
+  Model metadata and the nodes of a query are assumed not to change while that
+  query is being rendered: `model._meta.table` and a table's alias are read
+  once per render, and which `db_value` / `adapt` a field has once per column
+  or expression, where peewee reads them at every use.
+
 ## 0.2.4
 
 Shadow mode renders with peewee first and replays one-shot input to Rust; in

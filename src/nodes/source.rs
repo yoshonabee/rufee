@@ -7,59 +7,41 @@ use crate::classes::{SCOPE_COLUMN, SCOPE_NORMAL, SCOPE_SOURCE, SCOPE_VALUES};
 use crate::ctx::{Converter, Ctx, Over};
 use crate::nodes::basic;
 
-fn path_of(node: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
-    let py = node.py();
-    node.getattr(intern!(py, "_path"))?.extract()
-}
-
-/// `Source.apply_alias(ctx)`: in SCOPE_SOURCE write ` AS "alias"`.
-fn apply_alias<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
-    let py = ctx.py;
-    if ctx.scope() == SCOPE_SOURCE {
-        let explicit = node.getattr(intern!(py, "_alias"))?;
-        if explicit.is_truthy()? {
-            ctx.aliases.set(node, &explicit.extract::<String>()?)?;
-        }
-        let a = ctx.aliases.get(node)?;
-        ctx.literal(" AS ");
-        ctx.entity(&[&a])?;
+/// `if self._alias: ctx.alias_manager[self] = self._alias`.
+fn set_explicit_alias<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
+    let explicit = node.getattr(intern!(ctx.py, "_alias"))?;
+    if explicit.is_truthy()? {
+        ctx.aliases.set(node, &explicit)?;
     }
     Ok(())
 }
 
-/// `Source.apply_column(ctx)`: refer to the source by alias.
-fn apply_column<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
-    let py = ctx.py;
-    let explicit = node.getattr(intern!(py, "_alias"))?;
-    if explicit.is_truthy()? {
-        ctx.aliases.set(node, &explicit.extract::<String>()?)?;
-    }
-    let a = ctx.aliases.get(node)?;
-    ctx.entity(&[&a])
-}
-
 // Table.__sql__
+//
+// `Source.apply_alias` / `apply_column` store `_alias` again before they read
+// the alias back; `_alias` is stored once here, which leaves the same mapping.
 pub fn table<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
     let py = ctx.py;
-    let path = path_of(node)?;
-    let parts: Vec<&str> = path.iter().map(|s| s.as_str()).collect();
-    if ctx.scope() == SCOPE_VALUES {
-        return entity_path(ctx, &parts);
+    let scope = ctx.scope();
+    if scope == SCOPE_VALUES {
+        // Return the quoted table name.
+        return ctx.entity_path(&node.getattr(intern!(py, "_path"))?);
     }
-    let explicit = node.getattr(intern!(py, "_alias"))?;
-    if explicit.is_truthy()? {
-        ctx.aliases.set(node, &explicit.extract::<String>()?)?;
+    let settled = ctx.aliases.settled(node);
+    if !settled {
+        set_explicit_alias(ctx, node)?;
     }
-    if ctx.scope() == SCOPE_SOURCE {
-        entity_path(ctx, &parts)?;
-        return apply_alias(ctx, node);
+    if scope == SCOPE_SOURCE {
+        // Define the table and its alias.
+        ctx.entity_path(&node.getattr(intern!(py, "_path"))?)?;
+        ctx.literal(" AS ");
     }
-    apply_column(ctx, node)
-}
-
-/// `Entity(*path)`: drops empty parts and escapes the quote char per part.
-fn entity_path(ctx: &mut Ctx<'_>, parts: &[&str]) -> PyResult<()> {
-    ctx.entity(parts)
+    // Otherwise refer to the table by its alias.
+    ctx.alias_entity(node)?;
+    if !settled {
+        ctx.aliases.settle(node);
+    }
+    Ok(())
 }
 
 // Join.__sql__
@@ -67,9 +49,12 @@ pub fn join<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
     let py = ctx.py;
     let lhs = node.getattr(intern!(py, "lhs"))?;
     let rhs = node.getattr(intern!(py, "rhs"))?;
-    let join_type: String = node.getattr(intern!(py, "join_type"))?.extract()?;
+    let join_type = node.getattr(intern!(py, "join_type"))?;
+    let join_type: &str = join_type.extract()?;
     ctx.sql(&lhs)?;
-    ctx.literal(&format!(" {} ", join_type));
+    ctx.literal(" ");
+    ctx.literal(join_type);
+    ctx.literal(" ");
     ctx.sql(&rhs)?;
     let on = node.getattr(intern!(py, "_on"))?;
     if !on.is_none() {
@@ -82,10 +67,7 @@ pub fn join<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
 // ValuesList.__sql__
 pub fn values_list<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
     let py = ctx.py;
-    let explicit = node.getattr(intern!(py, "_alias"))?;
-    if explicit.is_truthy()? {
-        ctx.aliases.set(node, &explicit.extract::<String>()?)?;
-    }
+    set_explicit_alias(ctx, node)?;
     let scope = ctx.scope();
     if scope == SCOPE_SOURCE || scope == SCOPE_NORMAL {
         // `[EnclosedNodeList(row) for row in self._values]`
@@ -111,9 +93,8 @@ pub fn values_list<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResul
         // The SELECT list and ON clauses are SCOPE_SOURCE too.
         let is_operand = ctx.state.flags.in_expr || ctx.state.flags.in_projection;
         if scope == SCOPE_SOURCE && !is_operand {
-            let a = ctx.aliases.get(node)?;
             ctx.literal(" AS ");
-            ctx.entity(&[&a])?;
+            ctx.alias_entity(node)?;
             let columns = node.getattr(intern!(py, "_columns"))?;
             if columns.is_truthy()? {
                 // Any iterable, as `[Entity(c) for c in self._columns]`.
@@ -136,20 +117,20 @@ pub fn values_list<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResul
         }
         return Ok(());
     }
-    let a = ctx.aliases.get(node)?;
-    ctx.entity(&[&a])
+    ctx.alias_entity(node)
 }
 
 // CTE.__sql__
 pub fn cte<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
     let py = ctx.py;
-    let alias: String = node.getattr(intern!(py, "_alias"))?.extract()?;
+    let alias_obj = node.getattr(intern!(py, "_alias"))?;
+    let alias: &str = alias_obj.extract()?;
     if ctx.scope() != crate::classes::SCOPE_CTE {
-        return ctx.entity(&[&alias]);
+        return ctx.entity(&[alias]);
     }
     ctx.with_alias_scope(|ctx| {
-        ctx.aliases.set(node, &alias)?;
-        ctx.entity(&[&alias])?;
+        ctx.aliases.set(node, &alias_obj)?;
+        ctx.entity(&[alias])?;
         let columns = node.getattr(intern!(py, "_columns"))?;
         if columns.is_truthy()? {
             ctx.literal(" ");
@@ -173,36 +154,34 @@ pub fn cte<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
 // Field.__sql__ → ctx.sql(Column(model._meta.table, column_name))
 pub fn field<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
     let py = ctx.py;
-    let column_name: String = node.getattr(intern!(py, "column_name"))?.extract()?;
+    let column_name = node.getattr(intern!(py, "column_name"))?;
+    let column_name: &str = column_name.extract()?;
     if ctx.scope() == SCOPE_VALUES {
-        return ctx.entity(&[&column_name]);
+        return ctx.entity(&[column_name]);
     }
-    let table = node
-        .getattr(intern!(py, "model"))?
-        .getattr(intern!(py, "_meta"))?
-        .getattr(intern!(py, "table"))?;
+    let table = ctx.model_table(&node.getattr(intern!(py, "model"))?)?;
     ctx.with(Over::default().scope(SCOPE_COLUMN), |ctx| {
         ctx.sql(&table)?;
         ctx.literal(".");
-        ctx.entity(&[&column_name])
+        ctx.entity(&[column_name])
     })
 }
 
 // FieldAlias.__sql__ → ctx.sql(Column(self.source, self.field.column_name))
 pub fn field_alias<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
     let py = ctx.py;
-    let column_name: String = node
+    let column_name = node
         .getattr(intern!(py, "field"))?
-        .getattr(intern!(py, "column_name"))?
-        .extract()?;
+        .getattr(intern!(py, "column_name"))?;
+    let column_name: &str = column_name.extract()?;
     if ctx.scope() == SCOPE_VALUES {
-        return ctx.entity(&[&column_name]);
+        return ctx.entity(&[column_name]);
     }
     let source = node.getattr(intern!(py, "source"))?;
     ctx.with(Over::default().scope(SCOPE_COLUMN), |ctx| {
         ctx.sql(&source)?;
         ctx.literal(".");
-        ctx.entity(&[&column_name])
+        ctx.entity(&[column_name])
     })
 }
 
@@ -231,7 +210,7 @@ pub fn model_alias<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResul
     }
     let alias = node.getattr(intern!(py, "alias"))?;
     if alias.is_truthy()? {
-        ctx.aliases.set(node, &alias.extract::<String>()?)?;
+        ctx.aliases.set(node, &alias)?;
     }
     if ctx.scope() == SCOPE_SOURCE {
         let entity = model
@@ -239,22 +218,18 @@ pub fn model_alias<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResul
             .getattr(intern!(py, "entity"))?;
         ctx.sql(&entity)?;
         ctx.literal(" AS ");
-        let a = ctx.aliases.get(node)?;
-        return ctx.entity(&[&a]);
     }
-    let a = ctx.aliases.get(node)?;
-    ctx.entity(&[&a])
+    ctx.alias_entity(node)
 }
 
 // Model.__sql__ (an *instance* used as a value)
 pub fn model_instance<'py>(ctx: &mut Ctx<'py>, node: &Bound<'py, PyAny>) -> PyResult<()> {
     let py = ctx.py;
     if ctx.state.flags.is_fk_expr {
-        if let Some(conv) = ctx.state.flags.converter.clone() {
+        if let Some(conv) = ctx.state.flags.converter.callable(py)? {
             // try: ctx.sql(Value(self, converter=ctx.state.converter))
             // except (TypeError, ValueError): pass
-            let conv = conv.bind(py);
-            match ctx.value(node, Converter::Fn(conv), true) {
+            match ctx.value(node, Converter::Fn(&conv), true) {
                 Ok(()) => return Ok(()),
                 Err(e)
                     if e.is_instance_of::<pyo3::exceptions::PyTypeError>(py)

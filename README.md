@@ -94,21 +94,22 @@ rufee logs and counts, and how to read a mismatch.
      on any other version it degrades to a pure pass-through.
 
 Rendering time, `Context(**opts).sql(q).query()` including context
-construction (Apple Silicon, CPython 3.11, peewee 4.5.3, MySQL dialect options):
+construction (rufee 0.2.5, Apple Silicon, CPython 3.11, peewee 4.5.3, MySQL
+dialect options, best of three runs):
 
 | query | peewee | rufee | ratio |
 |---|---|---|---|
-| join select (2 tables, IN + 2 predicates, ORDER BY, LIMIT/OFFSET) | 77 µs | 9.3 µs | 8.2x |
-| simple select (1 predicate, ORDER BY, LIMIT) | 48 µs | 6.5 µs | 7.4x |
-| `SELECT COUNT(...) WHERE` | 25 µs | 4.3 µs | 5.8x |
-| insert (7 columns) | 31 µs | 6.3 µs | 5.0x |
-| `insert_many`, 100 rows | 1093 µs | 168 µs | 6.5x |
-| update (expression + where) | 29 µs | 5.0 µs | 5.8x |
-| delete (IN) | 15 µs | 3.8 µs | 3.9x |
+| join select (2 tables, IN + 2 predicates, ORDER BY, LIMIT/OFFSET) | 85 µs | 5.1 µs | 16.8x |
+| simple select (1 predicate, ORDER BY, LIMIT) | 55 µs | 3.5 µs | 15.5x |
+| `SELECT COUNT(...) WHERE` | 27 µs | 2.8 µs | 9.9x |
+| insert (7 columns) | 34 µs | 5.2 µs | 6.5x |
+| `insert_many`, 100 rows | 1292 µs | 42 µs | 30.5x |
+| update (expression + where) | 33 µs | 3.9 µs | 8.6x |
+| delete (IN) | 17 µs | 2.6 µs | 6.3x |
 
-peewee 4's own renderer is about 30% faster than 3.17's (join select 108 →
-77 µs), so the ratios are lower than rufee 0.1's against peewee 3.17.9
-(6–11x); rufee's absolute times are unchanged or slightly better.
+About 1 µs of each rufee time is fixed cost on the Python side, mostly
+constructing peewee's `Context`; `RUFEE_STATS=0` takes off another 0.3 µs by
+not timing and counting each render.
 
 Reproduce with `scripts/bench.py` (`--sqlite` for sqlite options, `--json`).
 
@@ -260,6 +261,11 @@ Ordered. Done items are kept for the record.
    the C API and calling each field's `db_value` converter, both required for
    byte-identical output. Going further means not reading the Python tree at
    all, which is the rejected "AST in Rust" design.
+   A second pass in 0.2.5 halved the times again (join select 9.8 → 5.1 µs,
+   `insert_many` ×100 184 → 42 µs) without changing that design: it skips
+   the Python calls whose result is already known, such as peewee's own
+   `db_value` on a `str` going into a `CharField`. See the 0.2.5 entry in
+   [`CHANGELOG.md`](CHANGELOG.md).
 10. ~~**Release**~~ Done: a `v*` tag runs CI, builds wheels and the sdist,
     publishes to PyPI (trusted publishing) and attaches them to the GitHub
     release.

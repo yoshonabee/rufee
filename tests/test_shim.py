@@ -309,6 +309,59 @@ def test_params_mismatch_without_sql(db, Item, monkeypatch, caplog):
     assert record.rufee["param_index"] == 0
 
 
+def test_stats_off_leaves_rust_renders_uncounted(db, Item):
+    q = Item.select().where(Item.qty > 1)
+    expected = peewee.Context(**db.get_context_options()).sql(q).query()
+    rufee.configure(stats=False)
+    assert db.get_sql_context().sql(q).query() == expected
+    assert rufee.stats.snapshot() == dict.fromkeys(rufee.stats.snapshot(), 0)
+    rufee.configure(stats=True)
+    assert db.get_sql_context().sql(q).query() == expected
+    assert rufee.stats.rust == 1 and rufee.stats.rust_ns > 0
+
+
+def test_stats_off_still_counts_fallbacks_and_errors(db, Item, monkeypatch):
+    class Unknown(peewee.Node):
+        def __sql__(self, ctx):
+            return ctx.literal("1")
+
+    rufee.configure(stats=False)
+    db.get_sql_context().sql(Item.select().order_by(Unknown())).query()
+    assert (rufee.stats.rust, rufee.stats.fallback, rufee.stats.errors) == (0, 1, 0)
+    assert rufee.stats.fallback_ns > 0
+
+    def boom(*args):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(_context._native, "render", boom)
+    db.get_sql_context().sql(Item.select()).query()
+    assert (rufee.stats.rust, rufee.stats.fallback, rufee.stats.errors) == (0, 2, 1)
+
+
+def test_stats_off_strict_mode_still_raises(db, Item):
+    class Unknown(peewee.Node):
+        def __sql__(self, ctx):
+            return ctx.literal("1")
+
+    rufee.configure(stats=False, fallback=False)
+    with pytest.raises(rufee.Unsupported):
+        db.get_sql_context().sql(Item.select().order_by(Unknown())).query()
+
+
+def test_stats_off_shadow_mode_is_counted(db, Item):
+    rufee.configure(stats=False, mode="shadow")
+    db.get_sql_context().sql(Item.select()).query()
+    assert rufee.stats.shadow == 1 and rufee.stats.mismatch == 0
+    assert rufee.stats.shadow_rust_ns > 0 and rufee.stats.shadow_peewee_ns > 0
+
+
+def test_stats_env(monkeypatch):
+    monkeypatch.setenv("RUFEE_STATS", "0")
+    assert _context._env_stats() is False
+    monkeypatch.delenv("RUFEE_STATS")
+    assert _context._env_stats() is True
+
+
 def test_log_sql_env(monkeypatch):
     monkeypatch.setenv("RUFEE_LOG_SQL", "0")
     assert _context._env_log_sql() is False

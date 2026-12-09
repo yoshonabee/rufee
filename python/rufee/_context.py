@@ -39,6 +39,8 @@ class _Config:
     fallback: bool = True
     # Whether mismatch logs carry the SQL strings (see _mismatch_details).
     log_sql: bool = True
+    # Whether a query rendered by Rust is timed and counted (see configure).
+    stats: bool = True
     # Set when peewee's version is outside the supported range.
     version_ok: bool = True
 
@@ -121,6 +123,7 @@ def configure(
     mode: str | None = None,
     fallback: bool | None = None,
     log_sql: bool | None = None,
+    stats: bool | None = None,
 ) -> None:
     """Change how :class:`Context` behaves.
 
@@ -129,9 +132,13 @@ def configure(
     :class:`rufee.Unsupported` instead of falling back to peewee.
     ``log_sql``: when ``False``, shadow-mismatch logs leave out the SQL strings
     and excerpts and keep only positions, lengths, counts and types.
+    ``stats``: when ``False``, a query rendered by Rust in ``"rust"`` mode is
+    neither timed nor counted, so ``stats.rust`` and ``stats.rust_ns`` stay
+    where they are. Fallbacks, errors and everything in shadow mode are still
+    counted.
 
-    Defaults come from the ``RUFEE_MODE``, ``RUFEE_FALLBACK`` and
-    ``RUFEE_LOG_SQL`` environment variables.
+    Defaults come from the ``RUFEE_MODE``, ``RUFEE_FALLBACK``,
+    ``RUFEE_LOG_SQL`` and ``RUFEE_STATS`` environment variables.
     """
     if mode is not None:
         if mode not in (MODE_RUST, MODE_SHADOW, MODE_OFF):
@@ -141,6 +148,12 @@ def configure(
         _config.fallback = bool(fallback)
     if log_sql is not None:
         _config.log_sql = bool(log_sql)
+    if stats is not None:
+        _config.stats = bool(stats)
+
+
+def _env_stats() -> bool:
+    return os.environ.get("RUFEE_STATS", "1") not in ("0", "false", "no")
 
 
 def _check_version() -> None:
@@ -653,10 +666,14 @@ class Context(_PeeweeContext):
         if _config.mode == MODE_SHADOW:
             return self._render_shadow(query)
         state = self.state
+        counted = _config.stats
         try:
-            start = perf_counter_ns()
-            result = _native.render(query, state.scope, state.parentheses, state.settings)
-            rust_ns = perf_counter_ns() - start
+            if counted:
+                start = perf_counter_ns()
+                result = _native.render(query, state.scope, state.parentheses, state.settings)
+                rust_ns = perf_counter_ns() - start
+            else:
+                result = _native.render(query, state.scope, state.parentheses, state.settings)
         except Unsupported as exc:
             return self._fallback(query, exc)
         except Exception as exc:  # noqa: BLE001 - any Rust-side failure is a fallback
@@ -673,9 +690,10 @@ class Context(_PeeweeContext):
         # `stats._add(rust=1, rust_ns=rust_ns)`, spelled out like `_emit` below:
         # this runs for every query, and the generic helpers cost about as much
         # as rendering a small one.
-        with stats._lock:
-            stats.rust += 1
-            stats.rust_ns += rust_ns
+        if counted:
+            with stats._lock:
+                stats.rust += 1
+                stats.rust_ns += rust_ns
         self._sql.append(result[0])
         self._values.extend(result[1])
         return self
@@ -809,4 +827,5 @@ class Context(_PeeweeContext):
 _config.mode = _env_mode()
 _config.fallback = _env_fallback()
 _config.log_sql = _env_log_sql()
+_config.stats = _env_stats()
 _check_version()

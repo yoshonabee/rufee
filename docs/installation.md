@@ -164,6 +164,7 @@ Four environment variables, all read **once at import time**:
 | `RUFEE_FALLBACK` | `1` | `0` / `false` / `no` makes an unsupported node raise `rufee.Unsupported` instead of re-rendering with peewee. Strict mode — for tests, not for production. |
 | `RUFEE_FORCE` | unset | `1` runs rufee against an unsupported peewee version anyway. See below. |
 | `RUFEE_LOG_SQL` | `1` | `0` / `false` / `no` leaves the SQL strings out of shadow-mismatch logs. The strings normally hold placeholders, not values; see [Do the logs contain user data?](migration-guide.md#do-the-logs-contain-user-data). |
+| `RUFEE_STATS` | `1` | `0` / `false` / `no` stops timing and counting the queries Rust renders in `rust` mode: `stats.rust` and `stats.rust_ns` no longer move, which saves about 0.3 µs a query. Fallbacks, errors and shadow mode are counted as before. Leave it on while you still watch `stats.rust` to see that queries take the Rust path. |
 
 Because they are read at import, setting `RUFEE_MODE` after `import rufee` has
 no effect. Change it at runtime through the API instead:
@@ -172,6 +173,7 @@ no effect. Change it at runtime through the API instead:
 rufee.configure(mode='shadow')   # or mode='rust' / 'off'
 rufee.configure(fallback=False)  # strict
 rufee.configure(log_sql=False)   # no SQL strings in mismatch logs
+rufee.configure(stats=False)     # do not time or count Rust renders
 ```
 
 Counters live in `rufee.stats` (`rust`, `fallback`, `errors`, `rejected`,

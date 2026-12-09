@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.2.5
+
+Renders take about half the time of 0.2.4, with the same output. Two fixes
+bring rufee's output back in line with peewee's, and a new setting turns off
+the counters of the Rust path.
 
 - **`RUFEE_STATS=0` / `rufee.configure(stats=False)` turns off the counters of
   the Rust path.** A query rendered by Rust in `rust` mode is then neither
@@ -14,6 +18,13 @@
   out. Rust rendered a collection holding a node, or any `Value`, to check, so
   `x IN (SQL(''),)` became `0 = 1` where peewee writes `x IN ()`, and the
   operand's values went through the column's `db_value` twice.
+- **Fix: a table built and dropped during a render could take another table's
+  alias.** Aliases were looked up by the table's address, and nothing kept the
+  table alive, so a new table at a freed address got the old one's alias. This
+  needs a `db_value` (or similar) that returns columns of tables it builds on
+  the spot: `IN` over three such values for tables `a`, `a`, `b` rendered
+  `IN ("t2"."x", "t2"."x", "t2"."x")` where peewee writes `..., "t3"."x")`.
+  Alias entries now keep their source alive.
 - **Faster renders, same output.** A render no longer makes Python calls whose
   result is already known:
   - *Conversions.* A column whose field uses peewee's own `db_value` / `adapt`

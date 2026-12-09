@@ -99,13 +99,13 @@ dialect options, best of three runs):
 
 | query | peewee | rufee | ratio |
 |---|---|---|---|
-| join select (2 tables, IN + 2 predicates, ORDER BY, LIMIT/OFFSET) | 85 µs | 5.1 µs | 16.8x |
-| simple select (1 predicate, ORDER BY, LIMIT) | 55 µs | 3.5 µs | 15.5x |
-| `SELECT COUNT(...) WHERE` | 27 µs | 2.8 µs | 9.9x |
-| insert (7 columns) | 34 µs | 5.2 µs | 6.5x |
-| `insert_many`, 100 rows | 1292 µs | 42 µs | 30.5x |
-| update (expression + where) | 33 µs | 3.9 µs | 8.6x |
-| delete (IN) | 17 µs | 2.6 µs | 6.3x |
+| join select (2 tables, IN + 2 predicates, ORDER BY, LIMIT/OFFSET) | 76 µs | 4.4 µs | 17.2x |
+| simple select (1 predicate, ORDER BY, LIMIT) | 48 µs | 3.2 µs | 14.7x |
+| `SELECT COUNT(...) WHERE` | 25 µs | 2.7 µs | 9.3x |
+| insert (7 columns) | 31 µs | 4.7 µs | 6.6x |
+| `insert_many`, 100 rows | 1106 µs | 38 µs | 29.0x |
+| update (expression + where) | 30 µs | 3.3 µs | 9.1x |
+| delete (IN) | 15 µs | 2.3 µs | 6.3x |
 
 About 1 µs of each rufee time is fixed cost on the Python side, mostly
 constructing peewee's `Context`; `RUFEE_STATS=0` takes off another 0.3 µs by
@@ -261,8 +261,8 @@ Ordered. Done items are kept for the record.
    the C API and calling each field's `db_value` converter, both required for
    byte-identical output. Going further means not reading the Python tree at
    all, which is the rejected "AST in Rust" design.
-   A second pass in 0.2.5 halved the times again (join select 9.8 → 5.1 µs,
-   `insert_many` ×100 184 → 42 µs) without changing that design: it skips
+   A second pass in 0.2.5 halved the times again (join select 9.8 → 4.4 µs,
+   `insert_many` ×100 184 → 38 µs) without changing that design: it skips
    the Python calls whose result is already known, such as peewee's own
    `db_value` on a `str` going into a `CharField`. See the 0.2.5 entry in
    [`CHANGELOG.md`](CHANGELOG.md).
